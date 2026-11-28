@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -253,12 +254,13 @@ def _run(task):
 def run_grid(feats: dict, workers: int | None = None) -> dict:
     tasks = [(n, k, s) for n in feats for k in range(len(configs())) for s in (1, 2)]
     out = {}
+    mod = importlib.import_module("sentinelle.scalp.multi_vague2")  # nom importable même lancé comme __main__ (fork ou spawn)
     if workers == 1:
-        _init(feats)
-        results = map(_run, tasks)
+        mod._init(feats)
+        results = map(mod._run, tasks)
     else:
-        ex = ProcessPoolExecutor(max_workers=workers or os.cpu_count(), initializer=_init, initargs=(feats,))
-        results = ex.map(_run, tasks, chunksize=4)
+        ex = ProcessPoolExecutor(max_workers=workers or os.cpu_count(), initializer=mod._init, initargs=(feats,))
+        results = ex.map(mod._run, tasks, chunksize=4)
     for name, k, scale, d, trades in results:
         out[(name, k, scale)] = {"daily": d, "trades": trades}
     if workers != 1:
