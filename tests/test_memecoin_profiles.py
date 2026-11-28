@@ -204,3 +204,19 @@ def test_high_quote_cannot_poison_persistent_peak_or_prevent_stop(tmp_path, monk
         assert restored["peak_equity_usd"] == high and not restored["positions"]
     finally:
         reopened.close()
+
+
+def test_receiving_an_old_pool_snapshot_again_cannot_establish_a_new_peak(db):
+    from tests.test_memecoin_engine import entered
+
+    feed, clock, step, _ = entered(db)
+    state = sim.load(db)[0]
+    peak = state["peak_equity_usd"]
+    # The previous cycle saw this pool rise but had no usable aggregate valuation.
+    feed.pair["priceUsd"] = "3"
+    state["assets"][MINT]["last"].update(price=3., pool_sha256=sim.pool_fingerprint(feed.pair))
+    db.set_meta(sim.KEY, json.dumps(state))
+    replayed = step(180)
+    assert replayed["equity"] > peak and replayed["peak_equity_usd"] == peak
+    changed = step(60, priceUsd="3.02")
+    assert changed["peak_equity_usd"] > peak

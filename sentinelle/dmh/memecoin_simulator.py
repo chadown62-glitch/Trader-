@@ -1148,10 +1148,17 @@ def tick(hub, db, bus):
         assets[mint]["checked"] = now
     # A cached or undated reply can neither mark a lot nor credit cash via a sale.
     now_ms = int(client.clock() * 1000)
+    peak_points = {}
     for mint, point in list(points.items()):
         if not fresh_receipt(point, now_ms):
             trace["quotes"][mint]["error"] = "réception périmée, future ou sans provenance"
             del points[mint]
+            continue
+        previous = assets[mint].get("last") or {}
+        received_before = previous.get("received_ms")
+        if (point["pool_sha256"] != previous.get("pool_sha256")
+                and (not _finite(received_before) or point["received_ms"] > received_before)):
+            peak_points[mint] = point  # a newer HTTP envelope alone cannot prove a new pool state
     state["stale_marks"] = sorted(held - points.keys() if network is not None else held)
     executed = {f["order_id"] for f in state["fills"] if f.get("order_id")}
     marked = set()
@@ -1171,7 +1178,7 @@ def tick(hub, db, bus):
     for pos in state["positions"].values():
         if pos["mint"] not in marked:
             pos.setdefault("unavailable_since", now)
-    record_peak(state, points, client.clock)  # all available marks and protective sales precede new entries
+    record_peak(state, peak_points, client.clock)  # all available marks and protective sales precede new entries
     gate = entry_gate(state, now, network, regime)  # written rules: transient valuation outage, market regime
     # Phase 2: safety re-check, pending entries, then new decisions (filled on a later observation, never on this one).
     for mint, point in points.items():
@@ -1241,7 +1248,7 @@ def tick(hub, db, bus):
         _resolve(state, oid, "expired", "aucune cotation postérieure valide dans les 10 minutes", now)
     # Valuation after processing: a lot not re-marked on a fresh quote this tick is stale.
     state["stale_marks"] = sorted({p["mint"] for p in state["positions"].values()} - marked)
-    record_peak(state, points, client.clock)
+    record_peak(state, peak_points, client.clock)
     state["entry_gate"] = entry_gate(state, now, network, regime)
     state["revision"] += 1
     state["curve"].append({"ts": now, "equity": None if state["stale_marks"] else equity(state),
