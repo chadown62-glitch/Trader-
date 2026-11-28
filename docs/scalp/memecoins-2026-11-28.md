@@ -149,6 +149,30 @@ Le correctif est une option rétrocompatible (`sale_accounting="slice"`) qui rep
 3. **Les frais dépassent le capital initial** : 57 € de frais pour un gain net de 76 € sur X5.
 4. **Transposée aux pools Solana, l'idée perdrait.** Le simulateur y compte au moins 2,6 % d'aller-retour : 0,3 % de frais du DEX et au moins 1 % d'impact par échange, plus 0,002 USD de réseau. Le rendement brut moyen de X5 est d'environ 1,2 % par transaction. Le rendement net serait donc d'environ −1,4 % par transaction.
 
+### Version 1.1 : positions ouvertes en fin d'historique (revue du 28 novembre sur `c3af778`)
+
+**Défaut relevé.** La v1.0 excluait une position encore ouverte à la dernière heure (31 août 2026, 23 h UTC). Cette exclusion dépendait d'une information postérieure à l'entrée : la position ne se clôturait pas avant la fin des données.
+
+**Reproduction avant correction.** Une transaction était exclue pour X1 à X4 (BONK, événement du 31 août à 9 h, +1,79 % marquée), et aucune pour X5.
+
+**Correction (v1.1).** La position est vendue à la dernière clôture, frais compris, et marquée comme clôture forcée.
+- Préenregistrement : `bf4cc82`, 23 h 49 min 40 s UTC.
+- Un seul calcul.
+- La v1.0 reste rejouable (`--version 1.0`), vérifiée identique aux résultats publiés, et ses résultats sont conservés dans `archives` du fichier JSON.
+
+| | X1 | X2 | X3 | X4 | X5 |
+|---|---|---|---|---|---|
+| Rendement géométrique hebdomadaire, v1.0 → v1.1 | −0,157 % → −0,152 % | +0,182 % (inchangé) | +0,122 % → +0,127 % | +0,243 % → +0,248 % | +0,426 % (inchangé) |
+| Capital final | 18,83 € → 19,09 € | 51,47 € | 43,15 € → 43,76 € | 61,66 € → 62,54 € | 106,09 € |
+| Drawdown | 60,6 % | 63,4 % | 54,6 % | 64,30 % → 64,43 % | 41,6 % |
+| p de Holm | 0,634 | 0,429 → 0,421 | 0,194 → 0,209 | 0,271 → 0,289 | 0,048 |
+
+**Attentes déclarées avant calcul.**
+- B1 confirmée : le verdict est inchangé, aucune candidate.
+- B2 confirmée : l'écart est d'au plus 0,005 point par semaine.
+
+Les tableaux ci-dessus (v1.0) restent la référence publiée ; aucun chiffre n'y a été réécrit.
+
 ## 4. Opportunités asymétriques : ce qui est testable avec les données autorisées
 
 | Piste | Testable aujourd'hui ? | Donnée manquante |
@@ -222,6 +246,7 @@ Le simulateur Solana existant ne force aucune entrée : zéro entrée si aucun l
 ```powershell
 python -m pytest tests/test_scalp_flux_memecoins.py -q
 python -m sentinelle.scalp.flux_memecoins --cache data/scalp-cache --out $env:TEMP\flux-memecoins-essai.json --trials ""
+python -m sentinelle.scalp.flux_memecoins --cache data/scalp-cache --out $env:TEMP\flux-memecoins-v10.json --trials "" --version 1.0
 ```
 
 La seconde commande télécharge les archives mensuelles vérifiées (environ 460 Mo) si elles ne sont pas en cache. Elle affiche ensuite le résumé des cinq sorties et les six tests avec leur p de Holm.
