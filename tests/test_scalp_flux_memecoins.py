@@ -1,0 +1,178 @@
+"""Memecoins — accélération organique de la demande : agrégation horaire, événement causal, cinq sorties, portefeuille
+de 30 €, test de permutation des signes et chaîne complète, sur données construites (aucun réseau)."""
+
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from sentinelle.scalp import flux_memecoins as F
+
+T0 = int(pd.Timestamp("2024-01-01", tz="UTC").value // 10**6)
+
+
+def _frame(c, o=None, h=None, lo=None, v=None, tb=None, quoted=None):
+    c = np.asarray(c, float)
+    n = len(c)
+    o = np.r_[c[0], c[:-1]] if o is None else np.asarray(o, float)
+    h = np.maximum(o, c) * 1.001 if h is None else np.asarray(h, float)
+    lo = np.minimum(o, c) * 0.999 if lo is None else np.asarray(lo, float)
+    v = np.full(n, 100.0) if v is None else np.asarray(v, float)
+    tb = 0.5 * v if tb is None else np.asarray(tb, float)
+    quoted = np.ones(n, bool) if quoted is None else np.asarray(quoted, bool)
+    idx = pd.Index(T0 + F.HOUR_MS * np.arange(n, dtype="int64"), name="t")
+    return pd.DataFrame({"o": o, "h": h, "l": lo, "c": c, "v": v, "tb": tb, "cote": quoted}, index=idx)
+
+
+def _flat(n, price=1.0):
+    return _frame(np.full(n, price))
+
+
+def test_minutes_are_aggregated_by_hour_with_taker_buy_and_empty_hours_are_unquoted():
+    t = T0 + 60_000 * np.r_[0, 1, 59, 120, 121]  # heures 0 et 2 cotées, heure 1 vide
+    full = pd.DataFrame({"t": t, "o": [1, 2, 3, 5, 6], "h": [2, 4, 3, 7, 6], "l": [1, 1, 2, 4, 5], "c": [2, 3, 4, 6, 5],
+                         "v": [10, 20, 30, 5, 5], "taker_buy": [6, 10, 20, 1, 4]}, dtype=float)
+    full["t"] = full["t"].astype("int64")
+    out = F.hourly_flow(full)
+    assert out.index.tolist() == [T0, T0 + F.HOUR_MS, T0 + 2 * F.HOUR_MS]
+    assert out.iloc[0][["o", "h", "l", "c", "v", "tb"]].tolist() == [1, 4, 1, 4, 60, 36]
+    assert not out["cote"].iloc[1] and out.iloc[1][["o", "c", "v"]].tolist() == [4, 4, 0]  # clôture reprise, volume nul
+    assert out.iloc[2][["o", "c", "v", "tb"]].tolist() == [5, 5, 10, 5]
+
+
+def _event_frame(n=400, at=300, jump=4.0, share=0.65, move=0.01):
+    c = np.full(n, 1.0)
+    c[at] = 1.0 + move
+    c[at + 1:] = c[at]
+    v = np.full(n, 100.0)
+    v[at] = 100.0 * jump
+    tb = 0.5 * v
+    tb[at] = share * v[at]
+    return _frame(c, v=v, tb=tb)
+
+
+def test_the_event_needs_every_condition_and_never_reads_the_future():
+    assert np.flatnonzero(F.features(_event_frame())["event"]).tolist() == [300]
+    assert not F.features(_event_frame(jump=2.9))["event"].any()  # volume sous 3 × la médiane
+    assert not F.features(_event_frame(share=0.59))["event"].any()  # part acheteuse sous 60 %
+    assert not F.features(_event_frame(move=0.031))["event"].any()  # le prix s'emballe déjà
+    assert not F.features(_event_frame(move=-0.001))["event"].any()
+    base = _event_frame()
+    later = base.copy()
+    later.iloc[301:, later.columns.get_loc("c")] *= 5  # tout le futur bouleversé
+    later.iloc[301:, later.columns.get_loc("v")] *= 50
+    assert F.features(base)["event"][:301].tolist() == F.features(later)["event"][:301].tolist()
+
+
+def _path(c, o=None, h=None, lo=None, pre=30, **kw):
+    """24 heures plates (ATR défini) puis le chemin donné ; la position est achetée à l'ouverture de l'heure « pre »."""
+    c = np.r_[np.full(pre, 1.0), c]
+    o = None if o is None else np.r_[np.full(pre, 1.0), o]
+    h = None if h is None else np.r_[np.full(pre, 1.001), h]
+    lo = None if lo is None else np.r_[np.full(pre, 0.999), lo]
+    return F.features(_frame(c, o, h, lo, **kw)), pre
+
+
+def test_x1_sells_at_the_close_of_the_24th_hour_and_pays_both_sides():
+    f, k = _path(np.full(40, 1.10), o=np.r_[1.0, np.full(39, 1.10)], h=np.full(40, 1.101), lo=np.r_[0.999, np.full(39, 1.099)])
+    r = F.run_exit(f, k, "X1_integrale", F.SIDE)
+    assert r["sortie"] == k + 23 and len(r["marques"]) == 24
+    assert r["rendement"] == pytest.approx(1.10 * (1 - F.SIDE) ** 2 - 1)
+    assert r["frais_achat"] + r["frais_vente"] == pytest.approx(F.SIDE + 1.10 * (1 - F.SIDE) * F.SIDE)
+
+
+def test_the_stop_fills_at_its_level_inside_the_hour_and_at_the_open_on_a_gap():
+    f, k = _path(np.r_[1.0, 0.95, 0.95], o=np.r_[1.0, 1.0, 0.95], h=np.r_[1.001, 1.001, 0.96], lo=np.r_[0.999, 0.85, 0.94])
+    r = F.run_exit(f, k, "X1_integrale", 0.0)
+    assert r["sortie"] == k + 1 and r["rendement"] == pytest.approx(-0.10)  # touché à 0,90 dans l'heure
+    f, k = _path(np.r_[1.0, 0.70, 0.70], o=np.r_[1.0, 0.70, 0.70], h=np.r_[1.001, 0.71, 0.71], lo=np.r_[0.999, 0.69, 0.69])
+    r = F.run_exit(f, k, "X1_integrale", 0.0)
+    assert r["sortie"] == k + 1 and r["rendement"] == pytest.approx(-0.30)  # ouverture sous le stop : vendu à l'ouverture
+
+
+def test_x2_sells_half_at_the_fee_aware_target_then_trails_and_sells_everything_below_the_floor():
+    target = 1.05 / (1 - F.SIDE) ** 2
+    c = np.r_[1.0, 1.08, 1.20, 1.20, 1.07]
+    o = np.r_[1.0, 1.0, 1.08, 1.20, 1.20]
+    h = np.r_[1.001, 1.09, 1.21, 1.21, 1.21]
+    lo = np.r_[0.999, 0.999, 1.07, 1.19, 1.07]
+    f, k = _path(c, o, h, lo)
+    r = F.run_exit(f, k, "X2_progressive", F.SIDE, stake_eur=24.0)
+    unit = (1 - F.SIDE)
+    half = 0.5 * unit * target * (1 - F.SIDE) + 0.5 * unit * 1.20 * 0.90 * (1 - F.SIDE)  # suiveur 10 % sous 1,20
+    assert r["sortie"] == k + 4 and r["rendement"] == pytest.approx(half - 1)
+    small = F.run_exit(f, k, "X2_progressive", F.SIDE, stake_eur=15.0)  # la moitié vaudrait moins de 10 €
+    assert small["sortie"] == k + 1 and small["rendement"] == pytest.approx(unit * target * (1 - F.SIDE) - 1)
+
+
+def test_x4_moves_the_stop_to_break_even_after_six_percent():
+    c = np.r_[1.0, 1.065, 1.0]
+    o = np.r_[1.0, 1.0, 1.065]
+    h = np.r_[1.001, 1.07, 1.066]
+    lo = np.r_[0.999, 0.999, 0.98]
+    f, k = _path(c, o, h, lo)
+    r = F.run_exit(f, k, "X4_protection", F.SIDE)
+    assert r["sortie"] == k + 2 and r["rendement"] == pytest.approx(0.0, abs=1e-12)  # point mort frais compris
+
+
+def test_x5_leaves_at_the_next_open_once_organic_demand_disappears():
+    n = 200
+    v = np.full(n, 100.0)
+    tb = 0.55 * v
+    k = 180
+    v[k + 2], tb[k + 2] = 50.0, 20.0  # heure close : 40 % d'achat, volume sous la médiane
+    c = np.full(n, 1.0)
+    c[k + 3:] = 1.02
+    o = np.r_[c[0], c[:-1]]
+    f = F.features(_frame(c, o, v=v, tb=tb))
+    r = F.run_exit(f, k, "X5_demande_disparue", 0.0)
+    assert r["sortie"] == k + 3 and r["rendement"] == pytest.approx(0.0)  # vendu à l'ouverture de k + 3 (1,00)
+
+
+def test_nothing_executes_on_an_unquoted_hour():
+    q = np.ones(60, bool)
+    q[31] = False
+    c = np.r_[np.full(30, 1.0), 1.0, 0.5, np.full(28, 1.0)]
+    f = F.features(_frame(c, lo=np.minimum(c, np.r_[c[0], c[:-1]]) * 0.999, quoted=q))
+    r = F.run_exit(f, 30, "X1_integrale", 0.0)
+    assert r["sortie"] != 31  # l'heure non cotée ne déclenche rien
+
+
+def test_the_sign_flip_test_is_one_sided_calibrated_and_publishes_its_counter():
+    frame = pd.DataFrame({"code": ["a", "b"], "x": [0.1, 0.2]})
+    t = F.sign_flip_test(frame, "x", draws=2000)
+    assert t["p_unilaterale"] == pytest.approx(0.25, abs=0.03) and t["tirages_au_moins_aussi_extremes"] >= 1
+    rng = np.random.default_rng(0)
+    rejections = np.mean([F.sign_flip_test(pd.DataFrame({"code": np.arange(40) % 20, "x": rng.normal(0, 1, 40)}), "x",
+                                           draws=400, seed=s)["p_unilaterale"] < 0.05 for s in range(200)])
+    assert rejections < 0.10
+    assert F.sign_flip_test(pd.DataFrame({"code": [], "x": []}), "x")["p_unilaterale"] == 1.0
+
+
+def _two_tokens():
+    a, b = _event_frame(n=500, at=300), _event_frame(n=500, at=300)
+    return {"AAA": F.features(a), "BBB": F.features(b)}
+
+
+def test_the_portfolio_holds_one_position_counts_cash_and_refuses_below_the_floor(monkeypatch):
+    feats = _two_tokens()
+    p = F.portfolio(feats, "X1_integrale", F.SIDE)
+    assert p["transactions"] == 1  # deux événements à la même heure : un seul achat (ordre alphabétique)
+    assert p["contribution_par_jeton_eur"].keys() == {"AAA"}
+    loss = 0.8 * 30 * ((1 - F.SIDE) ** 2 - 1)
+    assert p["capital_final_eur"] == pytest.approx(30 + loss)
+    assert p["frais_eur"]["total"] == pytest.approx(-loss)
+    assert p["drawdown_max"] == pytest.approx(-loss / 30, rel=1e-6)  # 20 % en liquidités, intacts
+    monkeypatch.setattr(F, "CAPITAL_EUR", 12.0)
+    assert F.portfolio(feats, "X1_integrale", F.SIDE)["achats_refuses_sous_10_eur"] == 2  # 9,60 € < 10 €
+
+
+def test_main_writes_the_results_and_the_six_holm_tests(monkeypatch, tmp_path):
+    frames = {n: _event_frame(n=600, at=300 + 40 * i) for i, n in enumerate(F.TOKENS)}
+    monkeypatch.setattr(F, "load", lambda *a, **k: frames)
+    out = F.main(["--out", str(tmp_path / "r.json"), "--trials", str(tmp_path / "t.jsonl")])
+    saved = json.loads((tmp_path / "r.json").read_text(encoding="utf-8"))
+    assert saved["schema"] == "scalp-flux-memecoins-v1" and len(saved["tests"]) == 6 and set(saved["sorties"]) == set(F.EXITS)
+    assert all("p_holm" in t for t in out["tests"]) and json.loads((tmp_path / "t.jsonl").read_text(encoding="utf-8"))["kind"] == "result"
+    assert saved["candidates_observation_prospective"] == []
