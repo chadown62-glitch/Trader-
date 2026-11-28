@@ -64,3 +64,39 @@ def test_transient_transport_errors_are_retried_and_http_errors_are_not(monkeypa
     assert annonces.retry(flaky) == "ok" and len(calls) == 3
     with pytest.raises(httpx.HTTPStatusError):
         annonces.retry(lambda: httpx.Response(404, request=httpx.Request("GET", "https://x.test")).raise_for_status())
+
+
+# -- version 2 (revue du 28 novembre sur c94517c) ---------------------------------------------------------------------
+def test_v2_a_shock_after_the_publication_never_enters_the_pre_window():
+    start = 1_700_000_000_000 // annonces.MINUTE * annonces.MINUTE
+    n = 3 * 1440
+    path = np.full(n, 100.0)
+    publish = start + 1440 * annonces.MINUTE + 15_000  # 15 s après le début de la minute 1440
+    path[1441:] = 80.0  # le choc arrive à l'ouverture de la minute suivante
+    bars = _bars(start, n, path)
+    assert annonces.window_returns(bars, publish)["r_avant_24h"] == pytest.approx(np.log(0.8))  # la v1 l'imputait à l'avant
+    v2 = annonces.window_returns_v2(bars, publish)
+    assert v2["log_avant_24h"] == pytest.approx(0.0) and v2["log_1h"] == pytest.approx(0.0) and v2["log_24h"] == pytest.approx(0.0)
+
+
+def test_v2_reports_log_geometric_and_simple_units_separately():
+    rows = [{"code": "a", "log_ecart_24h": np.log(0.8), "log_ecart_1h": 0.0, "ecart_relatif_24h": -0.2, "ecart_relatif_1h": 0.0,
+             "simple_24h_jeton": -0.25, "simple_1h_jeton": 0.0, "log_ecart_avant_24h": 0.0, "exclu": None},
+            {"code": "b", "log_ecart_24h": np.log(0.5), "log_ecart_1h": 0.0, "ecart_relatif_24h": -0.5, "ecart_relatif_1h": 0.0,
+             "simple_24h_jeton": -0.55, "simple_1h_jeton": 0.0, "log_ecart_avant_24h": 0.0, "exclu": None}]
+    t = annonces.summarize_v2(rows)["tests"][0]
+    assert t["moyenne_des_log_ecarts"] == pytest.approx((np.log(0.8) + np.log(0.5)) / 2)
+    assert t["ecart_geometrique_relatif"] == pytest.approx(np.sqrt(0.8 * 0.5) - 1)  # −36,8 %, et non −57,8 % lu en pourcentage
+    assert t["moyenne_des_ecarts_relatifs_simples"] == pytest.approx(-0.35) and t["moyenne_des_rendements_simples_bruts_des_jetons"] == pytest.approx(-0.40)
+
+
+def test_v2_the_sign_flip_test_is_calibrated_and_publishes_its_counter():
+    two = pd.DataFrame({"code": ["a", "b"], "x": [-0.1, -0.2]})
+    assert annonces.cluster_bootstrap_mean(two, "x")["p_unilaterale"] == 0.0  # ce que donnait la v1
+    t = annonces.sign_flip_test(two, "x")
+    assert t["tirages"] == annonces.BOOT and t["p_unilaterale"] == pytest.approx(0.25, abs=0.02)  # 1 configuration de signes sur 4
+    assert t["p_unilaterale"] == (1 + t["tirages_au_moins_aussi_extremes"]) / (1 + t["tirages"])
+    rng = np.random.default_rng(0)
+    pvals = [annonces.sign_flip_test(pd.DataFrame({"code": np.repeat(np.arange(20), 3), "x": rng.normal(0, 1, 60)}), "x", draws=400,
+                                     seed=k)["p_unilaterale"] for k in range(300)]
+    assert 0.02 <= np.mean(np.array(pvals) < 0.05) <= 0.09  # sous H0, environ 5 % de rejets
