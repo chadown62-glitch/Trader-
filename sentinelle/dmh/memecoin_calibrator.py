@@ -364,6 +364,7 @@ def _replay_causal(R, policy, stop, legacy, track=False, slices=None):
     if track:  # state of every lot at the end of every step, after its fills (see LotPaths)
         realized_path, remaining_path, stage_path = np.zeros((n, steps)), np.zeros((n, steps)), np.zeros((n, steps), int)
         remaining_path[:, :2] = entered[:, None]
+        ratio_path = R.copy()  # slice accounting: the realizable ratio of the remaining lot after the fills of each step
     open_ = entered.copy()
     pending, p_full, p_tier, p_share, p_reason = (np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool), np.zeros(n),
                                                   np.zeros(n, int))
@@ -389,12 +390,19 @@ def _replay_causal(R, policy, stop, legacy, track=False, slices=None):
         closed_at = np.where(closed, t, closed_at)
         open_ &= ~closed
         pending &= ~fill
-        if track:
-            realized_path[:, t], remaining_path[:, t], stage_path[:, t] = realized, np.where(open_, remaining, 0.0), stage
-        judge = open_ & ~pending & seen  # a lot with a pending sale is not judged again
         if slices is not None:  # the remaining lot: its liquidation value over its remaining basis
             with np.errstate(invalid="ignore", divide="ignore"):
                 ratio = np.where(remaining > 0, slice_value(M[:, t], L[:, t], N[:, t], remaining, size, costs) / remaining, ratio)
+            # memecoin_simulator._execute_sell (#206): an unsellable pending slice is replaced by a stop of the whole lot
+            # when the remaining lot is at its stop on this observation; that stop fills on a later observation.
+            swap = open_ & pending & seen & ~p_full & (ratio <= 1 - stop)
+            p_full, p_tier, p_share, p_reason = (p_full | swap, p_tier & ~swap, np.where(swap, 1.0, p_share),
+                                                 np.where(swap, 1, p_reason))
+        if track:
+            realized_path[:, t], remaining_path[:, t], stage_path[:, t] = realized, np.where(open_, remaining, 0.0), stage
+            if slices is not None:
+                ratio_path[:, t] = np.where(seen, ratio, np.nan)
+        judge = open_ & ~pending & seen  # a lot with a pending sale is not judged again
         high = np.where(judge, np.maximum(high, ratio), high)
         full, tier, share, stop_hit, trail_hit, floor_hit = _decide(np.where(judge, ratio, 1.0), high, stage, judge, policy, stop, legacy)
         new = full | tier
@@ -411,7 +419,7 @@ def _replay_causal(R, policy, stop, legacy, track=False, slices=None):
         last = np.nan_to_num(slice_value(M[:, -1], L[:, -1], N[:, -1], remaining, size, costs), nan=0.0)
         realized += np.where(open_, last, 0.0)
     out = realized - 1.0
-    lots = LotPaths(realized_path, remaining_path, stage_path, R) if track else None
+    lots = LotPaths(realized_path, remaining_path, stage_path, ratio_path) if track else None
     return np.where(entered, out, np.nan), np.where(entered, reason, NO_ENTRY), closed_at, lots
 
 
@@ -420,7 +428,9 @@ class LotPaths:
     """State of every causal lot at the end of every step, after its fills: cumulative proceeds (multiple of the stake),
     share still held, take-profit stage; ``ratio`` is the net liquidation ratio (NaN when unquoted). The liquidation
     value of what is held at step t is ``remaining[:, t] * ratio[:, t]``; the lot's whole return so far is
-    ``realized + remaining * ratio - 1`` (as ``memecoin_learner.open_lots`` evaluates an open lot)."""
+    ``realized + remaining * ratio - 1`` (as ``memecoin_learner.open_lots`` evaluates an open lot). Under the slice
+    accounting, ``ratio`` is the realizable ratio of the remaining lot itself (``slice_value(remaining) / remaining``),
+    so that the same formula values the remaining lot as one sale paying its own network fee."""
 
     realized: np.ndarray
     remaining: np.ndarray
@@ -486,11 +496,15 @@ def replay(paths: Paths, policy, size=REFERENCE_SIZE, *, legacy: bool = False, s
 
 
 def lot_paths(paths: Paths, policy, size=REFERENCE_SIZE, *, legacy: bool = False, entry_drift: float | None = SESSION_ENTRY_DRIFT,
-              costs: Costs = NOMINAL):
+              costs: Costs = NOMINAL, sale_accounting: str = "position"):
     """Causal replay with the state of every lot at every step: ``(returns, reasons, closing steps, LotPaths)``."""
+    _check_sale_accounting(sale_accounting)
     R = ratios(paths, size, "causal", entry_drift, costs)
     stop = ms.LEGACY["stop_loss"] if legacy else policy.stop_loss
-    return _replay_causal(R, policy, stop, legacy, track=True)
+    slices = None
+    if sale_accounting == "slice":
+        slices = (*mids(paths, size, entry_drift, costs)[:3], np.broadcast_to(np.asarray(size, float), (len(paths.strategy),)), costs)
+    return _replay_causal(R, policy, stop, legacy, track=True, slices=slices)
 
 
 def _trade_return_causal(price, liquidity, network, size, policy, entry_drift, costs=NOMINAL, sale_accounting="position"):
@@ -527,6 +541,12 @@ def _trade_return_causal(price, liquidity, network, size, policy, entry_drift, c
             if share >= 1.0 or remaining <= 1e-9:
                 remaining = 0.0
                 break
+        if pending is not None and math.isfinite(r) and by_slice and pending[1] < 1.0:
+            # memecoin_simulator._execute_sell (#206): the slice could not fill; the remaining lot at its stop on this
+            # observation replaces it by a stop of the whole lot, filled on a later observation
+            rest = slice_at(t, remaining) / remaining
+            if ms.exit_decision(dict(pos), rest, policy) == ("stop_loss", 1.0):
+                pending = ("stop_loss", 1.0, t, rest)
         if pending is None and math.isfinite(r):
             if by_slice:  # the remaining lot: its liquidation value over its remaining basis
                 r = slice_at(t, remaining) / remaining
