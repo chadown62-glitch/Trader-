@@ -136,3 +136,83 @@ def test_no_configuration_earns_on_a_driftless_walk_without_costs():
     f = V.features(_frame(c, highs=np.maximum(o, c) * np.exp(w), lows=np.minimum(o, c) * np.exp(-w), opens=o), _frame(c, opens=o))
     trades = np.concatenate([V.simulate(f, cfg, 0.0)["trades"] for cfg in V.configs() if cfg["filtre"] == "sans_filtre"])
     assert len(trades) > 1000 and abs(trades.mean()) < 3 * trades.std() / np.sqrt(len(trades))
+
+
+# -- version 1.1 (revue du 28 novembre sur 23a1688) -------------------------------------------------------------------
+def _quoted_frame(closes, quoted):
+    fr = _frame(closes)
+    fr["cote"] = np.asarray(quoted, bool)
+    return fr
+
+
+def test_v11_never_trades_on_a_fabricated_hour_and_defers_execution_to_the_next_quoted_open():
+    c = np.r_[_calm(30), 105.0, 105.0, np.full(10, 120.0)]  # cassure à 105, heure suivante absente (bougie plate), reprise à 120
+    quoted = np.ones(len(c), bool)
+    quoted[31] = False
+    fr = _quoted_frame(c, quoted)
+    fr.loc[fr.index[31], ["o", "h", "l", "c"]] = 105.0
+    fr.loc[fr.index[32], ["o", "h", "l"]] = [120.0, 120.2, 119.8]  # bougie de reprise cohérente
+    f = V.features(fr, fr)
+    cfg = _cfg("B_cassure", 24)
+    old = V.simulate(f, cfg, 0.0)
+    assert old["entries"][31] == 1 and old["ret"][32] == pytest.approx(120 / 105 - 1)  # la v1.0 achetait l'heure fabriquée
+    new = V.simulate_v11(f, cfg, 0.0)
+    assert new["entries"][31] == 0 and new["entries"][32] == 1 and new["ret"][32] == pytest.approx(0.0, abs=1e-12)
+
+
+def test_v11_liquidates_the_terminal_position_with_fees_and_counts_it():
+    c = np.r_[_calm(30), 105.0, 105.0]
+    o = np.r_[c[0], c[:-1]]
+    fr = _frame(c, opens=o)
+    f = V.features(fr, fr)
+    cfg = _cfg("B_cassure", 24)
+    assert V.simulate(f, cfg, 0.01)["trades"][-1] == pytest.approx(0.99 - 1)  # v1.0 : position ouverte comptée sans vente
+    new = V.simulate_v11(f, cfg, 0.01)
+    assert new["trades"][-1] == pytest.approx(0.99 * 0.99 - 1) and np.prod(1 + new["ret"]) == pytest.approx(0.9801)
+
+
+def _source(n, trades, rets, quoted=None):
+    ret = np.zeros(n)
+    held = np.zeros(n, bool)
+    for (a, b, _), r in zip(trades, rets):
+        ret[a:b + 1] = r
+        held[a:b] = True
+    return {"ret": ret, "held_open": held, "trades": trades, "o": np.full(n, 100.0), "c": np.full(n, 100.0),
+            "quoted": np.ones(n, bool) if quoted is None else quoted, "side": 0.01}
+
+
+def test_v11_a_switch_never_inherits_a_position_bought_before_it():
+    n = 100
+    b = _source(n, [(10, 30, -0.25), (40, 45, 0.0)], [-0.0136, 0.01])  # achat de B avant le changement (heure 20)
+    st = V.stitch_hourly({"A": _source(n, [], []), "B": b}, [(0, 20, "A"), (20, 60, "B")], n)
+    assert st["ret"][20:40].sum() == 0.0 and st["entries"][20:40].sum() == 0  # le lot historique de B n'est pas repris
+    assert st["entries"][40] == 1 and len(st["trades"]) == 1
+
+
+def test_v11_an_open_position_is_sold_at_the_first_quoted_open_after_the_segment():
+    n = 60
+    quoted = np.ones(n, bool)
+    quoted[30:33] = False
+    a = _source(n, [(10, 50, 0.0)], [0.0], quoted)
+    a["o"][33], a["c"][32] = 90.0, 100.0
+    st = V.stitch_hourly({"A": a}, [(0, 30, "A"), (30, 60, None)], n)
+    assert st["trades"][0][1] == 33 and st["ret"][33] == pytest.approx(0.9 * 0.99 - 1)
+
+
+def test_v11_the_30_euro_portfolio_refuses_a_buy_under_the_10_euro_floor():
+    n = 50
+    src = _source(n, [(5, 10, None), (20, 25, None)], [0.0, 0.0])
+    src["ret"][10], src["ret"][25] = -0.8, 1.0  # 30 € → 6 €, puis un achat qui aurait doublé le capital
+    st = V.stitch_hourly({"BTC": src}, [(0, n, "BTC")], n, floor=(30.0, 10.0))
+    assert st["achats_refuses"] == 1 and len(st["trades"]) == 1 and 30 * np.prod(1 + st["ret"]) == pytest.approx(6.0)
+
+
+def test_v11_doubled_costs_also_apply_inside_the_fund_sleeves():
+    rng = np.random.default_rng(3)
+    days = pd.date_range("2019-01-01", V.LAST_DAY, freq="D")
+    net = 0.002 + rng.normal(0, 0.005, len(days))
+    x = {"dates": days, "o": np.full(len(days) + 1, 100.0), "c": np.full(len(days) + 1, 100.0), "pos": np.ones((len(days), 1)),
+         "net": net[:, None], "net2": (net - 0.001)[:, None], "labels": ["toujours_long"]}
+    one, two = V.fund_sleeve_v11(x, 1), V.fund_sleeve_v11(x, 2)
+    mid = pd.Timestamp("2022-01-15")
+    assert one["r"][mid] == pytest.approx(net[days.get_loc(mid)]) and two["r"][mid] == pytest.approx(net[days.get_loc(mid)] - 0.001)
