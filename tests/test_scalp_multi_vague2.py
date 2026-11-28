@@ -1,0 +1,138 @@
+"""Programme multi-actifs, vague 2 : agrégation horaire, exécution à l'ouverture suivante, stops, fin du jour UTC,
+abstention, sélection glissante sans relecture, concentration et faisabilité à 30 €, sur données construites (aucun réseau)."""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from sentinelle.scalp import multi_vague2 as V
+
+T0 = 1_640_995_200_000  # 2022-01-01 00:00 UTC
+
+
+def _frame(closes, highs=None, lows=None, opens=None):
+    c = np.asarray(closes, float)
+    o = np.asarray(opens if opens is not None else np.r_[c[0], c[:-1]], float)
+    h = np.asarray(highs if highs is not None else np.maximum(o, c) + 0.2, float)
+    lo = np.asarray(lows if lows is not None else np.minimum(o, c) - 0.2, float)
+    return pd.DataFrame({"o": o, "h": h, "l": lo, "c": c, "v": 1.0}, index=pd.Index(T0 + np.arange(len(c)) * V.HOUR_MS, name="t"))
+
+
+def _calm(n):
+    return 100 + 0.1 * np.sin(np.arange(n))  # amplitude d'environ 0,4 par heure, aucun signal de cassure
+
+
+def _cfg(fam, p, sortie="temps", filtre="sans_filtre"):
+    return next(c for c in V.configs() if c["famille"] == fam and c["parametre"] == p and c["sortie"] == sortie and c["filtre"] == filtre)
+
+
+def test_hourly_bars_keep_the_first_open_the_last_close_and_the_extremes():
+    t = T0 + np.arange(120) * 60_000
+    full = pd.DataFrame({"t": t, "o": np.arange(120.0), "h": np.arange(120.0) + 1, "l": np.arange(120.0) - 1,
+                         "c": np.arange(120.0) + 0.5, "v": 1.0, "taker_buy": 0.0})
+    full.loc[60:119, ["o", "h", "l", "c"]] = np.nan  # deuxième heure sans aucune cotation
+    full = pd.concat([full, pd.DataFrame({"t": [T0 + 120 * 60_000], "o": [7.0], "h": [8.0], "l": [6.0], "c": [7.5], "v": [2.0], "taker_buy": [0.0]})])
+    hb = V.hourly_from_minutes(full.reset_index(drop=True))
+    assert hb.iloc[0][["o", "h", "l", "c", "v"]].tolist() == [0.0, 60.0, -1.0, 59.5, 60.0]
+    assert hb.iloc[1][["o", "c", "v"]].tolist() == [59.5, 59.5, 0.0]  # heure vide : bougie plate à la clôture précédente
+    assert hb.iloc[2][["o", "c"]].tolist() == [7.0, 7.5]
+
+
+def test_a_breakout_enters_at_the_next_open_pays_both_sides_and_leaves_after_48_hours():
+    c = np.r_[_calm(800), np.full(80, 106.0)]
+    c[800] = 105.0  # cassure à la clôture de l'heure 800
+    o = np.r_[c[0], c[:-1]]
+    o[801] = 106.0
+    f = V.features(_frame(c, opens=o), _frame(c, opens=o))
+    sim = V.simulate(f, _cfg("B_cassure", 24), 0.001)
+    assert sim["entries"][801] == 1 and sim["entries"][:801].sum() == 0 and sim["ret"][800] == 0.0
+    assert sim["trades"][0] == pytest.approx(o[849] / o[801] * 0.999 ** 2 - 1)  # sortie à l'ouverture de l'heure 849
+    assert not sim["held_open"][849] and sim["held_open"][848]
+
+
+def test_a_stop_inside_the_hour_exits_at_the_stop_and_a_gap_below_it_exits_at_the_open():
+    c = np.r_[_calm(800), np.full(10, 106.0)]
+    c[800] = 105.0
+    o = np.r_[c[0], c[:-1]]
+    lows = np.minimum(o, c) - 0.2
+    f0 = V.features(_frame(c, opens=o, lows=lows), _frame(c))
+    entry = o[801]  # achat à l'ouverture de l'heure qui suit la cassure
+    stop = entry - V.PROTECT_ATR * f0["atr"][800]
+    lows[803] = stop - 1.0  # le stop est touché pendant l'heure 803
+    f = V.features(_frame(c, opens=o, lows=lows), _frame(c))
+    assert V.simulate(f, _cfg("B_cassure", 24), 0.0)["trades"][0] == pytest.approx(stop / entry - 1)
+    o2 = o.copy()
+    o2[803], lows[803] = stop - 2.0, stop - 3.0  # ouverture déjà sous le stop
+    f2 = V.features(_frame(c, opens=o2, lows=lows), _frame(c))
+    assert V.simulate(f2, _cfg("B_cassure", 24), 0.0)["trades"][0] == pytest.approx((stop - 2.0) / entry - 1)
+
+
+def test_the_intraday_family_leaves_at_the_first_open_of_the_next_utc_day():
+    n = 24 * 40
+    c = _calm(n)
+    k = 24 * 35 + 10  # 10 h UTC du 36e jour
+    c[k:] = c[k:] + 3.0  # bond au-dessus de l'ouverture du jour + 0,5 × amplitude de la veille
+    f = V.features(_frame(c), _frame(c))
+    sim = V.simulate(f, _cfg("C_volatilite_jour", 0.5), 0.0)
+    first = int(np.argmax(sim["entries"]))
+    assert first == k + 1
+    assert sim["held_open"][24 * 36 - 1] and not sim["held_open"][24 * 36]  # vendu à 00:00 UTC du jour suivant
+    assert sim["entries"][first + 1:24 * 36].sum() == 0  # une seule entrée par jour
+
+
+def test_the_abstention_filter_only_reads_the_previous_btc_daily_closes():
+    days = 120
+    btc = np.r_[np.linspace(200, 100, 60 * 24), np.linspace(100, 300, 60 * 24)]
+    f = V.features(_frame(_calm(days * 24)), _frame(btc))
+    later = btc.copy()
+    later[100 * 24:101 * 24] = 1.0  # le 101e jour s'effondre pendant la journée
+    g = V.features(_frame(_calm(days * 24)), _frame(later))
+    assert np.array_equal(f["regime_ok"][:101 * 24], g["regime_ok"][:101 * 24])  # même jour : rien ne change
+    assert not f["regime_ok"][30 * 24] and f["regime_ok"][110 * 24]
+
+
+def _sleeve(cols, start="2020-09-01", end="2026-08-31"):
+    idx = pd.date_range(start, end, freq="D")
+    r = pd.DataFrame({k: fn(idx) for k, fn in enumerate(cols)}, index=idx)
+    return {"r": r, "exp": (r != 0).astype(float), "entries": (r != 0).astype(int), "labels": [f"c{k}" for k in range(len(cols))], "side": 0.001}
+
+
+def test_the_walk_forward_choice_reads_only_the_trailing_year_and_holds_cash_without_a_positive_sharpe():
+    rng = np.random.default_rng(1)
+    noise = rng.normal(0, 0.01, 2192)
+    good_past = lambda idx: np.where(idx < pd.Timestamp("2021-09-01"), 0.004, -0.004)[: len(idx)] + noise[: len(idx)]  # noqa: E731
+    good_future = lambda idx: np.where(idx < pd.Timestamp("2021-09-01"), -0.004, 0.004)[: len(idx)] + noise[: len(idx)]  # noqa: E731
+    wf = V.walk_forward(_sleeve([good_past, good_future]), V.rebalance_dates("2021-09-01", "2021-12-31"))
+    assert wf["choix"][0]["choix"] == "c0"  # le futur favorable à c1 n'est pas lu
+    flat = V.walk_forward(_sleeve([lambda idx: -0.001 + noise[: len(idx)] * 0]), V.rebalance_dates("2021-09-01", "2021-12-31"))
+    assert flat["choix"][0]["choix"] == "liquidités" and (flat["r"] == 0).all()
+
+
+def test_concentration_takes_the_best_recent_sleeve_and_the_30_euro_feasibility_uses_the_10_euro_floor():
+    idx = pd.date_range("2021-09-01", "2022-03-31", freq="D")
+    rng = np.random.default_rng(2)
+    mk = lambda mu: {"r": pd.Series(mu + rng.normal(0, 0.01, len(idx)), index=idx), "exp": pd.Series(1.0, index=idx),  # noqa: E731
+                     "entries": pd.Series(0, index=idx)}
+    p = V.concentrate({"BTC": mk(-0.003), "ETH": mk(0.004)}, {"BTC": 0.001, "ETH": 0.001})
+    assert {c["poche"] for c in p["choix"][8:]} == {"ETH"}
+    assert V.feasibility_30("P2", 1.2)["statut"] == "irréalisable"
+    assert V.feasibility_30("P1", 0.99)["statut"].startswith("irréalisable")
+    assert V.feasibility_30("P3", 0.40)["statut"] == "faisable" and V.feasibility_30("P3", 0.30)["statut"] == "interrompu"
+
+
+def test_the_budget_is_finite_and_fixed():
+    cfgs = V.configs()
+    assert len(cfgs) == 32 and len({c["nom"] for c in cfgs}) == 32
+    assert {c["famille"] for c in cfgs} == set(V.FAMILIES) and {c["filtre"] for c in cfgs} == set(V.FILTERS)
+
+
+def test_no_configuration_earns_on_a_driftless_walk_without_costs():
+    """Contrôle de non-lecture du futur : sur des prix martingales, l'espérance par transaction reste nulle."""
+    rng = np.random.default_rng(7)
+    n, sg = 24 * 400, 0.008
+    c = 100 * np.exp(np.cumsum(rng.normal(-sg ** 2 / 2, sg, n)))
+    o = np.r_[c[0], c[:-1]]
+    w = np.abs(rng.normal(0, sg / 2, n))
+    f = V.features(_frame(c, highs=np.maximum(o, c) * np.exp(w), lows=np.minimum(o, c) * np.exp(-w), opens=o), _frame(c, opens=o))
+    trades = np.concatenate([V.simulate(f, cfg, 0.0)["trades"] for cfg in V.configs() if cfg["filtre"] == "sans_filtre"])
+    assert len(trades) > 1000 and abs(trades.mean()) < 3 * trades.std() / np.sqrt(len(trades))
