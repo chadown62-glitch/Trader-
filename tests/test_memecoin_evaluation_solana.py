@@ -11,7 +11,7 @@ def fixture():
     dates = [f"2026-11-{i:02d}T12:00:00Z" for i in (1, 2, 3, 8)]
     key = "momentum/M"
     market = dict(version=1, evidence="synthetic", chain="solana", source_ref="unit-test",
-                  max_age_seconds=120, universe=["M"], frames=[])
+                  max_age_seconds=120, settings={"reserve_fraction": ".25"}, universe=["M"], frames=[])
     trace = dict(version=1, market_sha256="fixture", producer="test", protocol_id="test-fees",
                  strategies=list(m.NAMES), cost_scale=1, steps=[])
     for i, (date, held, amount, price, side) in enumerate(zip(
@@ -82,3 +82,12 @@ def test_refuses_unsupported_evidence(problem):
         trace["steps"][1]["orders"] *= 2
     with pytest.raises((KeyError, ValueError, m.EvidenceGap)):
         m.audit(market, trace, "fixture")
+
+
+def test_reserve_includes_buy_costs_and_is_declared_before_the_replay():
+    market, trace = fixture()
+    market["settings"]["reserve_fraction"] = "0.665"  # 19.95 EUR required, only 19.90 after the buy
+    with pytest.raises(ValueError, match="Réserve"):
+        m.audit(market, trace, "fixture")
+    del market["settings"]["reserve_fraction"]
+    assert m.compare(market, "fixture", [trace])["runs"]["1"]["portfolio"]["status"] == "indeterminate"

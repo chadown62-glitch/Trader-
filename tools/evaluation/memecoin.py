@@ -116,6 +116,9 @@ def audit(market, trace, fingerprint):
             fees = {k: number(quote["costs_eur"][k]) * scale for k in COSTS}
             charge = sum(fees.values())
             if side == "buy":
+                reserve = number(market["settings"]["reserve_fraction"], hi=D(1))
+                if not reserve or cash - mid - charge < nav * reserve:
+                    raise ValueError("Réserve de liquidités du protocole non respectée")
                 if nav <= peak * D(".9") or key in positions or mid + charge > cash:
                     raise ValueError("Achat incompatible avec le frein, le lot existant ou le cash")
                 cash -= mid + charge
