@@ -45,8 +45,14 @@ Version 1.1 (revue indépendante du 28 novembre sur 23a1688 ; la version 1.0 et 
 - P3 à 30 € : chaque achat est refusé sous le plancher de 10 € ; pas de quantité, arrondi et change non démontrés ;
 - coûts doublés appliqués aussi à l'intérieur des poches des fonds (matrice net2 de la vague 1).
 
-Lancement : python -m sentinelle.scalp.multi_vague2 --cache data/scalp-cache            (version 1.1)
-            python -m sentinelle.scalp.multi_vague2 --cache data/scalp-cache --version 1.0   (rejeu archivé)
+Version 1.2 (réexamen du 28 novembre sur 1bbe3b1 ; les versions 1.0 et 1.1 restent archivées et rejouables) :
+- le plancher de P3 est vérifié après la vente exécutée à la même ouverture que le nouvel achat ;
+- chaque transaction garde son type de sortie (ouverture ou intrahoraire) : une entrée à la même ouverture qu'une sortie
+  d'ouverture reste permise à tous les niveaux de raccordement, si bien que raccorder une poche seule la reproduit ;
+- une sortie intrahoraire tombant sur l'heure de changement cède la place à la vente d'ouverture du changement.
+
+Lancement : python -m sentinelle.scalp.multi_vague2 --cache data/scalp-cache                  (version 1.2)
+            python -m sentinelle.scalp.multi_vague2 --cache data/scalp-cache --version 1.1   (rejeu archivé ; 1.0 aussi)
 """
 
 from __future__ import annotations
@@ -256,7 +262,7 @@ def simulate_v11(f: dict, cfg: dict, side: float) -> dict:
             if pending == "exit":
                 factor = o[i] / ref * (1 - side)
                 value *= factor
-                trades.append((entry_i, i, value - 1))
+                trades.append((entry_i, i, value - 1, True))  # sortie à l'ouverture
                 tid[i] = k
                 in_pos = False
             else:
@@ -271,7 +277,7 @@ def simulate_v11(f: dict, cfg: dict, side: float) -> dict:
                 px = min(o[i], stop)
                 factor *= px / ref * (1 - side)
                 value *= px / ref * (1 - side)
-                trades.append((entry_i, i, value - 1))
+                trades.append((entry_i, i, value - 1, bool(o[i] <= stop)))  # ouverture franchissante : sortie d'ouverture
                 in_pos = False
             else:
                 factor *= c[i] / ref
@@ -286,7 +292,7 @@ def simulate_v11(f: dict, cfg: dict, side: float) -> dict:
         if i == n - 1 and in_pos:  # liquidation conventionnelle à la dernière clôture, frais compris
             factor *= 1 - side
             value *= 1 - side
-            trades.append((entry_i, i, value - 1))
+            trades.append((entry_i, i, value - 1, False))
             in_pos = False
         ret[i] = factor - 1
         if not in_pos and pending is None and i < n - 1 and sig[i] and not (intraday and entry_day == day[i]):
@@ -578,11 +584,13 @@ def _merge(segments):
     return out
 
 
-def stitch_hourly(sources: dict, segments: list, n: int, floor: tuple[float, float] | None = None) -> dict:
+def stitch_hourly(sources: dict, segments: list, n: int, floor: tuple[float, float] | None = None, version: str = "1.2") -> dict:
     """Poche (ou portefeuille) qui suit une source par segment d'heures [début, fin). Seules les transactions achetées
     pendant le segment sont reprises ; une transaction encore ouverte à la fin du segment est vendue à la première
     ouverture cotée suivante (frais d'un côté). Une seule position à la fois. Avec « floor » = (capital, plancher), un achat
-    est refusé quand le capital courant est sous le plancher."""
+    est refusé quand le capital courant est sous le plancher. Version 1.2 : capital après la vente de la même ouverture,
+    type de sortie conservé (une sortie d'ouverture libère cette même ouverture), sortie intrahoraire de l'heure de
+    changement remplacée par la vente d'ouverture. Version 1.1 : comportement archivé."""
     out, held, entries = np.zeros(n), np.zeros(n, bool), np.zeros(n, int)
     trades, refused, free_from = [], 0, 0
     wealth, upto = 1.0, 0
@@ -590,32 +598,44 @@ def stitch_hourly(sources: dict, segments: list, n: int, floor: tuple[float, flo
         if src is None:
             continue
         S = sources[src]
-        for a, b, _ in S["trades"]:
+        for tr in S["trades"]:
+            a, b = tr[0], tr[1]
+            at_open = bool(tr[3]) if len(tr) > 3 else False
             if a < max(s0, free_from) or a >= e0:
                 continue
             if floor is not None:
-                wealth *= float(np.prod(1 + out[upto:a]))
-                upto = a
-                if wealth * floor[0] < floor[1]:
+                if version == "1.1":
+                    wealth *= float(np.prod(1 + out[upto:a]))
+                    upto = a
+                    current = wealth
+                else:
+                    current = float(np.prod(1 + out[:a + 1]))  # vente exécutée à cette même ouverture comprise
+                if current * floor[0] < floor[1]:
                     refused += 1
                     continue
-            end, liq = b, False
+            end, liq, exit_open = b, False, at_open
             if b >= e0:
                 L = e0
                 while L < n - 1 and not S["quoted"][L]:
                     L += 1
-                if L < b:
-                    end, liq = L, True
-            seg = S["ret"][a:end + 1].copy()
-            hold = S["held_open"][a:end + 1].copy()
+                if L < b or (version != "1.1" and L == b and not at_open):
+                    end, liq, exit_open = L, True, True
+            if version != "1.1" and len(tr) > 4:  # trajectoire propre de la transaction (heures partagées non mélangées)
+                seg, hold = np.array(tr[4][:end - a + 1], float), np.array(tr[5][:end - a + 1], bool)
+            else:
+                seg = S["ret"][a:end + 1].copy()
+                hold = S["held_open"][a:end + 1].copy()
             if liq:
                 seg[-1] = S["o"][end] / S["c"][end - 1] * (1 - S["side"]) - 1
                 hold[-1] = False
             out[a:end + 1] = (1 + out[a:end + 1]) * (1 + seg) - 1
             held[a:end + 1] |= hold
             entries[a] += 1
-            trades.append((a, end, float(np.prod(1 + seg) - 1)))
-            free_from = end if liq else end + 1
+            trades.append((a, end, float(np.prod(1 + seg) - 1), exit_open, seg, hold))
+            if version == "1.1":
+                free_from = end if liq else end + 1
+            else:
+                free_from = end if exit_open else end + 1
     return {"ret": out, "held_open": held, "entries": entries, "trades": trades, "achats_refuses": refused}
 
 
@@ -632,7 +652,7 @@ def hour_index(t_ms: np.ndarray, when: pd.Timestamp) -> int:
     return int(np.searchsorted(t_ms, int(when.value // 10**6)))
 
 
-def crypto_sleeve_v11(name: str, grid: dict, feats: dict, scale: int) -> dict:
+def crypto_sleeve_v11(name: str, grid: dict, feats: dict, scale: int, version: str = "1.2") -> dict:
     """Poche crypto : sélection trimestrielle sur les 365 jours précédents (rendements journaliers de chaque configuration
     au même niveau de coût), raccordée heure par heure depuis l'état détenu."""
     f = feats[name]
@@ -650,7 +670,7 @@ def crypto_sleeve_v11(name: str, grid: dict, feats: dict, scale: int) -> dict:
         segments.append((hour_index(t, q), hour_index(t, nxt), pick))
     sources = {k: {**grid[(name, k, scale)]["hourly"], "o": f["o"], "c": f["c"], "quoted": f["quoted"], "side": SIDE * scale}
                for k in range(len(cfgs))}
-    st = stitch_hourly(sources, segments, len(t))
+    st = stitch_hourly(sources, segments, len(t), version=version)
     return {**st, "daily": to_daily(t, st), "choix": choices, "o": f["o"], "c": f["c"], "quoted": f["quoted"], "side": SIDE * scale}
 
 
@@ -702,7 +722,7 @@ def fund_sleeve_v11(x: dict, scale: int) -> dict:
     return {"r": r, "exp": e, "entries": n_, "choix": choices, "side": side}
 
 
-def concentrate_v11(sleeves: dict, t_ms: np.ndarray) -> dict:
+def concentrate_v11(sleeves: dict, t_ms: np.ndarray, version: str = "1.2") -> dict:
     """P3 version 1.1 : chaque lundi, la poche crypto de meilleur Sharpe sur 90 jours (jusqu'à la veille), liquidités si
     aucun n'est positif ; changement de poche rejoué depuis la position détenue ; achat refusé sous 10 € sur 30 €."""
     names = list(sleeves)
@@ -716,11 +736,11 @@ def concentrate_v11(sleeves: dict, t_ms: np.ndarray) -> dict:
         pick = names[k] if scores[k] > 0 else None
         picks.append({"lundi": m.strftime("%Y-%m-%d"), "poche": pick or "liquidités"})
         segments.append((hour_index(t_ms, m), hour_index(t_ms, nxt), pick))
-    st = stitch_hourly(sleeves, segments, len(t_ms), floor=(CAPITAL_EUR, FLOOR_EUR))
+    st = stitch_hourly(sleeves, segments, len(t_ms), floor=(CAPITAL_EUR, FLOOR_EUR), version=version)
     return {**to_daily(t_ms, st), "choix": picks, "achats_refuses": st["achats_refuses"], "transactions": len(st["trades"])}
 
 
-def evaluate_v11(grid: dict, feats: dict, prep: dict) -> dict:
+def evaluate_v11(grid: dict, feats: dict, prep: dict, version: str = "1.2") -> dict:
     names = [c["nom"] for c in configs()]
     rows, pvals = [], []
     for n in CRYPTO:
@@ -736,14 +756,14 @@ def evaluate_v11(grid: dict, feats: dict, prep: dict) -> dict:
     assert all(np.array_equal(feats[n]["t"], t_ms) for n in CRYPTO), "grilles horaires différentes"
     portfolios = {}
     for scale in (1, 2):
-        cs = {n: crypto_sleeve_v11(n, grid, feats, scale) for n in CRYPTO}
+        cs = {n: crypto_sleeve_v11(n, grid, feats, scale, version) for n in CRYPTO}
         fs = {n: fund_sleeve_v11(prep[n], scale) for n in FUNDS}
         sides = {**{n: SIDE * scale for n in CRYPTO}, **{n: FUND_SIDE * scale for n in FUNDS}}
         cd = {n: {"r": oos(cs[n]["daily"]["r"]), "exp": oos(cs[n]["daily"]["exp"]), "entries": oos(cs[n]["daily"]["entries"])} for n in CRYPTO}
         fd = {n: {"r": oos(fs[n]["r"]), "exp": oos(fs[n]["exp"]), "entries": oos(fs[n]["entries"])} for n in FUNDS}
         p1 = combine(cd, sides)
         p2 = combine({**cd, **fd}, sides)
-        p3 = concentrate_v11(cs, t_ms)
+        p3 = concentrate_v11(cs, t_ms, version)
         p4 = vol_target(p2, float(np.mean(list(sides.values()))))
         portfolios[scale] = {"P1": p1, "P2": p2, "P3": p3, "P4": p4, "crypto": cs, "fonds": fs, "cd": cd, "fd": fd}
     base, doubled = portfolios[1], portfolios[2]
@@ -783,7 +803,7 @@ def main(argv=None):
     ap.add_argument("--out", default="research/multi-v1/vague2.json")
     ap.add_argument("--trials", default="research/multi-v1/trials.jsonl")
     ap.add_argument("--workers", type=int, default=None)
-    ap.add_argument("--version", default="1.1", choices=("1.0", "1.1"), help="1.1 par défaut ; 1.0 pour le rejeu des résultats archivés")
+    ap.add_argument("--version", default="1.2", choices=("1.0", "1.1", "1.2"), help="1.2 par défaut ; 1.0 et 1.1 pour le rejeu des résultats archivés")
     args = ap.parse_args(argv)
     t0 = time.time()
     with httpx.Client(timeout=120, follow_redirects=True, headers={"User-Agent": "sentinelle-simulation"}) as client:
@@ -792,7 +812,7 @@ def main(argv=None):
     feats = {n: features(hourly[n], hourly["BTC"]) for n in CRYPTO}
     grid = run_grid(feats, args.workers, args.version)
     prep = V1.prepare_v2({n: ohlc[n] for n in FUNDS}, "2.1")
-    res = evaluate(grid, fund_sleeves(prep)) if args.version == "1.0" else evaluate_v11(grid, feats, prep)
+    res = evaluate(grid, fund_sleeves(prep)) if args.version == "1.0" else evaluate_v11(grid, feats, prep, args.version)
     series = {n: {"symbole": CRYPTO[n], "debut": pd.to_datetime(hourly[n].index[0], unit="ms").strftime("%Y-%m-%d %H:%M"),
                   "fin": pd.to_datetime(hourly[n].index[-1], unit="ms").strftime("%Y-%m-%d %H:%M"), "heures": int(len(hourly[n])),
                   "heures_cotees": int(hourly[n]["cote"].sum()) if "cote" in hourly[n] else None,
@@ -816,7 +836,7 @@ def main(argv=None):
         best = sorted(res["configurations"], key=lambda r: -r["geometrique_hebdomadaire"])[:5]
         with open(args.trials, "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                 "engine": "multi-vague2" if args.version == "1.0" else "multi-vague2-v1.1", "kind": "result",
+                                 "engine": "multi-vague2" if args.version == "1.0" else f"multi-vague2-v{args.version}", "kind": "result",
                                  "portefeuilles": summary, "predictions_constatees": res["predictions_constatees"],
                                  "configurations_les_plus_rentables": [{k: r[k] for k in ("instrument", "configuration", "geometrique_hebdomadaire",
                                                                                           "drawdown_max", "p_holm_96")} for r in best]},

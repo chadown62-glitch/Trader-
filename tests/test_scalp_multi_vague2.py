@@ -174,7 +174,8 @@ def test_v11_liquidates_the_terminal_position_with_fees_and_counts_it():
 def _source(n, trades, rets, quoted=None):
     ret = np.zeros(n)
     held = np.zeros(n, bool)
-    for (a, b, _), r in zip(trades, rets):
+    for tr, r in zip(trades, rets):
+        a, b = tr[0], tr[1]
         ret[a:b + 1] = r
         held[a:b] = True
     return {"ret": ret, "held_open": held, "trades": trades, "o": np.full(n, 100.0), "c": np.full(n, 100.0),
@@ -216,3 +217,40 @@ def test_v11_doubled_costs_also_apply_inside_the_fund_sleeves():
     one, two = V.fund_sleeve_v11(x, 1), V.fund_sleeve_v11(x, 2)
     mid = pd.Timestamp("2022-01-15")
     assert one["r"][mid] == pytest.approx(net[days.get_loc(mid)]) and two["r"][mid] == pytest.approx(net[days.get_loc(mid)] - 0.001)
+
+
+# -- version 1.2 (réexamen du 28 novembre sur 1bbe3b1) -----------------------------------------------------------------
+def _switch_sources(n=12):
+    a = _source(n, [(1, 10, None, False)], [0.0])
+    a["side"], a["o"][3], a["c"][2] = 0.0, 25.0, 100.0  # A vendue au changement : ouverture 25 contre 100 à la clôture
+    b = _source(n, [(3, 5, None, False)], [0.0])
+    b["side"] = 0.0
+    b["ret"][5] = 1.0  # B achetée à la même ouverture double à sa sortie
+    return {"A": a, "B": b}, [(0, 3, "A"), (3, n, "B")]
+
+
+def test_v12_the_30_euro_floor_counts_the_sale_at_the_same_open_before_buying():
+    sources, segments = _switch_sources()
+    old = V.stitch_hourly(sources, segments, 12, floor=(30.0, 10.0), version="1.1")
+    assert old["achats_refuses"] == 0 and 30 * np.prod(1 + old["ret"]) == pytest.approx(15.0)  # ce que donnait la 1.1
+    new = V.stitch_hourly(sources, segments, 12, floor=(30.0, 10.0))
+    assert new["achats_refuses"] == 1 and 30 * np.prod(1 + new["ret"]) == pytest.approx(7.5)
+
+
+def test_v12_restitching_a_single_sleeve_reproduces_it():
+    sources, segments = _switch_sources()
+    inner = V.stitch_hourly(sources, segments, 12)
+    assert [t[0] for t in inner["trades"]] == [1, 3] and np.prod(1 + inner["ret"]) == pytest.approx(0.5)
+    sleeve = {**inner, "o": np.full(12, 100.0), "c": np.full(12, 100.0), "quoted": np.ones(12, bool), "side": 0.0}
+    assert np.prod(1 + V.stitch_hourly({"S": sleeve}, [(0, 12, "S")], 12, version="1.1")["ret"]) == pytest.approx(0.25)  # 1.1
+    outer = V.stitch_hourly({"S": sleeve}, [(0, 12, "S")], 12)
+    assert np.allclose(outer["ret"], inner["ret"]) and len(outer["trades"]) == 2
+
+
+def test_v12_an_intrahour_stop_at_the_switch_hour_yields_to_the_sale_at_the_open():
+    n = 10
+    a = _source(n, [(1, 3, None, False)], [0.0])
+    a["side"], a["ret"][3] = 0.0, -0.40  # stop intrahoraire à 60 pendant l'heure du changement, ouverture à 100
+    assert np.prod(1 + V.stitch_hourly({"A": a}, [(0, 3, "A"), (3, n, None)], n, version="1.1")["ret"]) == pytest.approx(0.6)
+    st = V.stitch_hourly({"A": a}, [(0, 3, "A"), (3, n, None)], n)
+    assert np.prod(1 + st["ret"]) == pytest.approx(1.0) and st["trades"][0][3] is True  # vente à l'ouverture du changement
