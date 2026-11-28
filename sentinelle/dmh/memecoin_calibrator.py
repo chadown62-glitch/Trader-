@@ -108,6 +108,12 @@ TOP_EXITS = 4
 MAX_DRAWDOWN = 0.40  # survival constraints of the selection
 MIN_STRESS_EQUITY = 0.50  # the worst equity in the rug-pull stress set must stay above 50 % of the initial capital
 EXECUTIONS = ("causal", "immediate")  # see the module docstring; "causal" is the contract of the paper session (#91)
+# Sale accounting of a causal replay. "position" (default, every recorded version): a slice is credited at the net
+# liquidation ratio of the WHOLE position times the share sold, so its network fee and impact are scaled by the share,
+# and exits are judged on the whole position's ratio. "slice" (28 November 2026, report only until a new version is
+# recorded): as memecoin_simulator._sell, every sale is valued on the quantity actually sold (its own impact, the full
+# network fee of the swap) and exits are judged on the remaining lot (its liquidation value over its remaining basis).
+SALE_ACCOUNTINGS = ("position", "slice")
 NO_ENTRY = 5  # reason code of a path whose entry could not be filled (no finite observation after the signal)
 # Overlapping portfolio (see ``portfolio``): the paper session holds at most MAX_OPEN_LOTS lots at once (fleet limit) and
 # its learner only sees closed trades. One signal every ARRIVAL_GAP_MIN minutes, fixed before any result: the cadence at
@@ -262,6 +268,35 @@ def net_ratio(mid_value, liquidity, network, size, costs: Costs = NOMINAL):
     return np.maximum(0.0, mid_value * (1 - impact) * (1 - costs.dex_fee) - network) / size
 
 
+def slice_value(mid_value, liquidity, network, fraction, size, costs: Costs = NOMINAL):
+    """Net proceeds, as a multiple of the stake ``size``, of selling ``fraction`` of the original quantity whose whole
+    mid value is ``mid_value`` (mirrors memecoin_simulator.value on the quantity sold: impact of that slice, DEX fee,
+    the full network fee of the swap). ``fraction=1`` gives ``net_ratio``."""
+    m = np.asarray(fraction, float) * mid_value
+    with np.errstate(invalid="ignore", divide="ignore"):
+        impact = np.maximum(costs.min_impact, m / (m + liquidity / 2))
+    return np.maximum(0.0, m * (1 - impact) * (1 - costs.dex_fee) - network) / size
+
+
+def mids(paths: Paths, size=REFERENCE_SIZE, entry_drift: float | None = SESSION_ENTRY_DRIFT, costs: Costs = NOMINAL):
+    """Causal mid value of the whole bought quantity at every step (NaN where ``ratios`` is NaN), with the depth and the
+    network fee of every step: the inputs of ``slice_value``."""
+    n = len(paths.strategy)
+    size = np.broadcast_to(np.asarray(size, float), (n,)).copy()
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mid = entry(size, paths.liquidity[:, 1], paths.network[:, 1], costs)
+        M = mid[:, None] * paths.price / paths.price[:, 1:2]
+    R = ratios(paths, size, "causal", entry_drift, costs)
+    return np.where(np.isfinite(R), M, np.nan), paths.liquidity, paths.network, size
+
+
+def _check_sale_accounting(sale_accounting, execution="causal"):
+    if sale_accounting not in SALE_ACCOUNTINGS:
+        raise ValueError(f"comptabilité des ventes inconnue : {sale_accounting}")
+    if sale_accounting == "slice" and execution != "causal":
+        raise ValueError("la comptabilité par tranche ne s'applique qu'au contrat causal")
+
+
 def _check_execution(execution):
     if execution not in EXECUTIONS:
         raise ValueError(f"contrat d'exécution inconnu : {execution}")
@@ -318,8 +353,9 @@ def _decide(ratio, high, stage, open_, policy, stop, legacy):
     return stop_hit | trail_hit | floor_hit, tier_hit, tier_share, stop_hit, trail_hit, floor_hit
 
 
-def _replay_causal(R, policy, stop, legacy, track=False):
-    """Decision on the ratio of step T, fill at the ratio of step T+1 (see the module docstring)."""
+def _replay_causal(R, policy, stop, legacy, track=False, slices=None):
+    """Decision on the ratio of step T, fill at the ratio of step T+1 (see the module docstring). ``slices`` =
+    ``(M, L, N, size, costs)`` switches to the "slice" sale accounting (see ``SALE_ACCOUNTINGS``)."""
     n, steps = R.shape
     entered = np.isfinite(R[:, 1]) if steps > 1 else np.zeros(n, bool)
     remaining, realized, high = np.ones(n), np.zeros(n), np.ones(n)
@@ -334,9 +370,17 @@ def _replay_causal(R, policy, stop, legacy, track=False):
     for t in range(2, steps):
         ratio = R[:, t]
         seen = np.isfinite(ratio)
-        fill = open_ & pending & seen & (ratio > 0)  # nothing realizable, or nothing observed: the order waits
-        sold = np.where(fill, np.where(p_full, remaining, remaining * p_share), 0.0)
-        realized += np.where(fill, sold * ratio, 0.0)
+        if slices is None:
+            fill = open_ & pending & seen & (ratio > 0)  # nothing realizable, or nothing observed: the order waits
+            sold = np.where(fill, np.where(p_full, remaining, remaining * p_share), 0.0)
+            realized += np.where(fill, sold * ratio, 0.0)
+        else:
+            M, L, N, size, costs = slices
+            want = np.where(p_full, remaining, remaining * p_share)
+            proceeds = np.nan_to_num(slice_value(M[:, t], L[:, t], N[:, t], want, size, costs), nan=0.0)
+            fill = open_ & pending & seen & (proceeds > 0)  # the slice itself must be realizable
+            sold = np.where(fill, want, 0.0)
+            realized += np.where(fill, proceeds, 0.0)
         remaining -= sold
         stage += (fill & p_tier).astype(int)
         reason = np.where(fill & p_full, p_reason, reason)
@@ -348,6 +392,9 @@ def _replay_causal(R, policy, stop, legacy, track=False):
         if track:
             realized_path[:, t], remaining_path[:, t], stage_path[:, t] = realized, np.where(open_, remaining, 0.0), stage
         judge = open_ & ~pending & seen  # a lot with a pending sale is not judged again
+        if slices is not None:  # the remaining lot: its liquidation value over its remaining basis
+            with np.errstate(invalid="ignore", divide="ignore"):
+                ratio = np.where(remaining > 0, slice_value(M[:, t], L[:, t], N[:, t], remaining, size, costs) / remaining, ratio)
         high = np.where(judge, np.maximum(high, ratio), high)
         full, tier, share, stop_hit, trail_hit, floor_hit = _decide(np.where(judge, ratio, 1.0), high, stage, judge, policy, stop, legacy)
         new = full | tier
@@ -356,8 +403,13 @@ def _replay_causal(R, policy, stop, legacy, track=False):
         p_tier = np.where(new, tier & ~full, p_tier)
         p_share = np.where(new, share, p_share)
         p_reason = np.where(new, np.where(stop_hit, 1, np.where(trail_hit, 2, np.where(floor_hit, 3, 0))), p_reason)
-    final = np.nan_to_num(R[:, -1], nan=0.0) if steps > 2 else np.zeros(n)
-    realized += remaining * np.where(open_, np.maximum(final, 0.0), 0.0)  # sold at the last observation, 0 if missing
+    if slices is None:
+        final = np.nan_to_num(R[:, -1], nan=0.0) if steps > 2 else np.zeros(n)
+        realized += remaining * np.where(open_, np.maximum(final, 0.0), 0.0)  # sold at the last observation, 0 if missing
+    elif steps > 2:
+        M, L, N, size, costs = slices
+        last = np.nan_to_num(slice_value(M[:, -1], L[:, -1], N[:, -1], remaining, size, costs), nan=0.0)
+        realized += np.where(open_, last, 0.0)
     out = realized - 1.0
     lots = LotPaths(realized_path, remaining_path, stage_path, R) if track else None
     return np.where(entered, out, np.nan), np.where(entered, reason, NO_ENTRY), closed_at, lots
@@ -378,7 +430,7 @@ class LotPaths:
 
 def replay(paths: Paths, policy, size=REFERENCE_SIZE, *, legacy: bool = False, stop_override: float | None = None, matrix=None,
            execution: str = "causal", entry_drift: float | None = SESSION_ENTRY_DRIFT, with_steps: bool = False,
-           costs: Costs = NOMINAL):
+           costs: Costs = NOMINAL, sale_accounting: str = "position"):
     """Vectorised replay of an exit policy on all paths. Returns per-trade return and exit reasons (codes): 0 end of
     path, 1 stop, 2 trailing, 3 break-even, 4 tiers exhausted, 5 entry never filled (return NaN, not a trade).
     ``with_steps`` (causal contract only) also returns the step at which each lot is closed."""
@@ -386,8 +438,10 @@ def replay(paths: Paths, policy, size=REFERENCE_SIZE, *, legacy: bool = False, s
     n = len(paths.strategy)
     R = ratios(paths, size, execution, entry_drift, costs) if matrix is None else matrix
     stop = (stop_override if stop_override is not None else (ms.LEGACY["stop_loss"] if legacy else policy.stop_loss))
+    _check_sale_accounting(sale_accounting, execution)
     if execution == "causal":
-        out, reason, closed_at, _ = _replay_causal(R, policy, stop, legacy)
+        slices = (*mids(paths, size, entry_drift, costs)[:3], np.broadcast_to(np.asarray(size, float), (n,)), costs) if sale_accounting == "slice" else None
+        out, reason, closed_at, _ = _replay_causal(R, policy, stop, legacy, slices=slices)
         return (out, reason, closed_at) if with_steps else (out, reason)
     if with_steps:
         raise ValueError("les pas de clôture ne sont fournis que pour le contrat causal")
@@ -439,8 +493,9 @@ def lot_paths(paths: Paths, policy, size=REFERENCE_SIZE, *, legacy: bool = False
     return _replay_causal(R, policy, stop, legacy, track=True)
 
 
-def _trade_return_causal(price, liquidity, network, size, policy, entry_drift, costs=NOMINAL):
+def _trade_return_causal(price, liquidity, network, size, policy, entry_drift, costs=NOMINAL, sale_accounting="position"):
     price, liquidity, network = (np.asarray(x, float) for x in (price, liquidity, network))
+    by_slice = sale_accounting == "slice"
 
     def ratio_at(t):
         if not (np.isfinite(price[t]) and np.isfinite(liquidity[t]) and np.isfinite(network[t])):
@@ -452,12 +507,18 @@ def _trade_return_causal(price, liquidity, network, size, policy, entry_drift, c
         return math.nan, []  # the entry was never filled: no trade
     mid1 = float(entry(np.array([size]), np.array([liquidity[1]]), np.array([network[1]]), costs)[0])
     pos, remaining, realized, events, pending = {"high": 1.0, "stage": 0}, 1.0, 0.0, [], None
+    def slice_at(t, fraction):
+        return float(slice_value(mid1 * price[t] / price[1], liquidity[t], network[t], fraction, size, costs))
+
     for t in range(2, len(price)):
         r = ratio_at(t)
-        if pending is not None and math.isfinite(r) and r > 0:  # the decision of an earlier step is filled here
+        proceeds = None
+        if pending is not None and math.isfinite(r) and by_slice:
+            proceeds = slice_at(t, remaining * pending[1])
+        if pending is not None and math.isfinite(r) and (proceeds > 0 if by_slice else r > 0):  # filled here
             why, share, decided_t, decided_r = pending
             sold = remaining * share
-            realized += sold * r
+            realized += proceeds if by_slice else sold * r
             remaining -= sold
             events.append((t, why, round(share, 4), round(r, 4), decided_t, round(decided_r, 4)))
             pending = None
@@ -467,23 +528,26 @@ def _trade_return_causal(price, liquidity, network, size, policy, entry_drift, c
                 remaining = 0.0
                 break
         if pending is None and math.isfinite(r):
+            if by_slice:  # the remaining lot: its liquidation value over its remaining basis
+                r = slice_at(t, remaining) / remaining
             d = ms.exit_decision(pos, r, policy)
             if d is not None:
                 pending = (d[0], d[1], t, r)
     final = ratio_at(len(price) - 1) if len(price) > 2 else math.nan
     if remaining > 0 and math.isfinite(final):  # sold at the last observation of the horizon, 0 when it is missing
-        realized += remaining * max(final, 0.0)
+        realized += slice_at(len(price) - 1, remaining) if by_slice else remaining * max(final, 0.0)
     return realized - 1.0, events
 
 
 def trade_return(price, liquidity, network, size, policy=ms.CALIBRATED, execution: str = "causal",
-                 entry_drift: float | None = SESSION_ENTRY_DRIFT, costs: Costs = NOMINAL) -> tuple[float, list]:
+                 entry_drift: float | None = SESSION_ENTRY_DRIFT, costs: Costs = NOMINAL, sale_accounting: str = "position") -> tuple[float, list]:
     """Scalar replay of one trade with ``memecoin_strategies.exit_decision`` (reference for the vectorised replay).
     Causal events are ``(fill step, reason, share, fill ratio, decision step, decision ratio)``; immediate events are
     ``(step, reason, share, ratio)``. A causal entry that could not be filled returns ``(nan, [])``."""
     _check_execution(execution)
+    _check_sale_accounting(sale_accounting, execution)
     if execution == "causal":
-        return _trade_return_causal(price, liquidity, network, size, policy, entry_drift, costs)
+        return _trade_return_causal(price, liquidity, network, size, policy, entry_drift, costs, sale_accounting)
     if costs != NOMINAL:
         raise ValueError("le contrat immédiat ne reproduit que calibration-v1, aux coûts nominaux")
     mid0 = float(entry(np.array([size]), np.array([liquidity[0]]), np.array([network[0]]))[0])
