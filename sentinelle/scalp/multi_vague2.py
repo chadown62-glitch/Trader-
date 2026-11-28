@@ -100,13 +100,14 @@ def hourly_from_minutes(full: pd.DataFrame) -> pd.DataFrame:
 def load_hourly(cache, client) -> dict[str, pd.DataFrame]:
     out = {}
     for name, symbol in CRYPTO.items():
-        path = Path(cache) / f"{symbol}-1h-{FIRST_MONTH}-{LAST_MONTH}.parquet"
+        path = Path(cache) / f"{symbol}-1h-{FIRST_MONTH}-{LAST_MONTH}.npz"
         if path.exists():
-            out[name] = pd.read_parquet(path)
+            z = np.load(path)
+            out[name] = pd.DataFrame({k: z[k] for k in ("o", "h", "l", "c", "v")}, index=pd.Index(z["t"], name="t"))
             continue
         full, _ = data.load_bars(symbol, FIRST_MONTH, LAST_MONTH, cache, client=client)
         frame = hourly_from_minutes(full)
-        frame.to_parquet(path)
+        np.savez(path, t=frame.index.to_numpy(), **{k: frame[k].to_numpy(float) for k in ("o", "h", "l", "c", "v")})
         out[name] = frame
     return out
 
