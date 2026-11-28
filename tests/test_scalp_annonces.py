@@ -100,3 +100,12 @@ def test_v2_the_sign_flip_test_is_calibrated_and_publishes_its_counter():
     pvals = [annonces.sign_flip_test(pd.DataFrame({"code": np.repeat(np.arange(20), 3), "x": rng.normal(0, 1, 60)}), "x", draws=400,
                                      seed=k)["p_unilaterale"] for k in range(300)]
     assert 0.02 <= np.mean(np.array(pvals) < 0.05) <= 0.09  # sous H0, environ 5 % de rejets
+
+
+def test_v2_a_publication_at_23_59_loads_the_entry_day_and_both_horizons():
+    publish = int(pd.Timestamp("2022-03-01 23:59:15", tz="UTC").value // 10**6)
+    assert annonces.window_days(publish) == ["2022-02-28", "2022-03-01", "2022-03-02"]  # entrée et horizons le 02/03
+    pm = publish // annonces.MINUTE * annonces.MINUTE
+    reads = [pm - annonces.DAY, pm - annonces.MINUTE, pm + annonces.MINUTE, pm + annonces.HOUR, pm + annonces.DAY]
+    days = {pd.Timestamp(t, unit="ms").strftime("%Y-%m-%d") for t in reads}
+    assert days <= set(annonces.window_days(publish))

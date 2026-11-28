@@ -155,8 +155,13 @@ def window_returns_v2(bars: pd.DataFrame, publish_ms: int) -> dict | None:
 
 
 def window_days(publish_ms: int) -> list[str]:
+    """Toutes les dates UTC de l'intervalle inclusif qui va de la première à la dernière des cinq observations lues
+    (début et fin de la fenêtre antérieure, entrée, horizons 1 h et 24 h)."""
     pm = publish_ms // MINUTE * MINUTE
-    return sorted({datetime.fromtimestamp(t / 1000, tz=timezone.utc).strftime("%Y-%m-%d") for t in (pm - DAY, pm, pm + MINUTE + DAY)})
+    t0 = pm + MINUTE
+    first, last = pm - DAY, t0 + DAY - MINUTE
+    days = pd.date_range(pd.Timestamp(first, unit="ms").normalize(), pd.Timestamp(last, unit="ms").normalize(), freq="D")
+    return [d.strftime("%Y-%m-%d") for d in days]
 
 
 def event_study_v2(events: list[dict], cache, client) -> list[dict]:
