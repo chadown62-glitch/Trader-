@@ -233,20 +233,151 @@ def summarize(rows: list[dict]) -> dict:
     return out
 
 
+# -- version 2 (revue indépendante du 28 novembre sur 173a279 ; la v1, son préenregistrement et ses résultats restent archivés)
+FLOOR_EUR = 10.0  # plancher économique du dépôt (dmh.router.economic_minimum), dans l'unité du capital fictif
+
+
+def _next_open(t: np.ndarray, o: np.ndarray, after: int) -> tuple[float, int] | None:
+    """Première ouverture observée strictement après l'instant « after » (aucune exécution rétrodatée)."""
+    k = int(np.searchsorted(t, after, side="right"))
+    while k < len(t) and not np.isfinite(o[k]):
+        k += 1
+    return (float(o[k]), int(t[k])) if k < len(t) else None
+
+
+def exit_return_v2(bars: pd.DataFrame, entry_t: int, rule: tuple, side: float) -> tuple[float, int] | None:
+    """Rendement net et instant de sortie effectif d'une position ouverte à l'ouverture de entry_t.
+
+    Ordres posés avant chaque minute : stop et prise de bénéfice exécutés au seuil, ou à l'ouverture si elle le franchit ;
+    stop suiveur posé à (1 − écart) × la plus haute clôture déjà connue. Sortie au temps : clôture de la minute
+    d'échéance si elle est cotée, sinon première ouverture observée ensuite. Aucune observation postérieure : None."""
+    sub = bars.loc[entry_t:]
+    t = sub.index.to_numpy(np.int64)
+    o, h, lo, c = (sub[k].to_numpy(float) for k in ("o", "h", "l", "c"))
+    if not len(t) or t[0] != entry_t or not np.isfinite(o[0]):
+        return None
+    entry = float(o[0])
+    deadline = entry_t + ((rule[1] if rule[0] == "temps" else HORIZON) - 1) * MINUTE  # minute d'échéance
+    stop = tp = None
+    if rule[0] == "crochet":
+        tp, stop = entry * (1 + rule[1]), entry * (1 - rule[2])
+    peak = entry
+    for i in range(len(t)):
+        if t[i] > deadline:
+            break
+        if not np.isfinite(o[i]):
+            continue
+        if rule[0] == "suiveur":
+            stop = peak * (1 - rule[1])
+        if stop is not None and o[i] <= stop:
+            return o[i] * (1 - side) / (entry * (1 + side)) - 1, int(t[i])
+        if tp is not None and o[i] >= tp:
+            return o[i] * (1 - side) / (entry * (1 + side)) - 1, int(t[i])
+        if stop is not None and lo[i] <= stop:
+            return stop * (1 - side) / (entry * (1 + side)) - 1, int(t[i]) + MINUTE - 1
+        if tp is not None and h[i] >= tp:
+            return tp * (1 - side) / (entry * (1 + side)) - 1, int(t[i]) + MINUTE - 1
+        if np.isfinite(c[i]):
+            peak = max(peak, c[i])
+    k = int(np.searchsorted(t, deadline))
+    if k < len(t) and t[k] == deadline and np.isfinite(c[k]):
+        return c[k] * (1 - side) / (entry * (1 + side)) - 1, deadline + MINUTE - 1
+    nxt = _next_open(t, o, deadline)
+    if nxt is None:
+        return None  # fenêtre tronquée : aucune exécution observable
+    return nxt[0] * (1 - side) / (entry * (1 + side)) - 1, nxt[1]
+
+
+def study_v2(events: list[dict], cache, client) -> list[dict]:
+    rows = []
+    for ev in events:
+        for tk in ev["jetons"]:
+            row = {"code": ev["code"], "titre": ev["titre"], "publication_ms": ev["publication_ms"], "jeton": tk}
+            try:
+                data.guard(ev["publication_ms"] - DAY, ev["publication_ms"] + (LOOKAHEAD_DAYS + 4) * DAY)
+            except data.ReservedPeriodError:
+                rows.append({**row, "exclu": "période réservée"})
+                continue
+            bars, why = listing_bars(f"{tk}USDT", ev["publication_ms"], cache, client)
+            if bars is None:
+                rows.append({**row, "exclu": why})
+                continue
+            start = int(bars.index[0])
+            entry_t = start + ENTRY_DELAY * MINUTE
+            res = {k: exit_return_v2(bars, entry_t, r, SIDE) for k, r in EXITS.items()}
+            if any(v is None for v in res.values()):
+                rows.append({**row, "exclu": "fenêtre tronquée ou entrée non cotée"})
+                continue
+            stress = {k: exit_return_v2(bars, entry_t, r, STRESS) for k, r in EXITS.items()}
+            rows.append({**row, "exclu": None, "debut_cotation_ms": start, "entree_ms": entry_t,
+                         "delai_annonce_cotation_h": round((start - ev["publication_ms"]) / 3_600_000, 2),
+                         "rendements": {k: v[0] for k, v in res.items()}, "sorties_ms": {k: v[1] for k, v in res.items()},
+                         "rendements_stress": {k: v[0] for k, v in stress.items()}})
+    return rows
+
+
+def portfolio_v2(rows: list[dict], rule_name: str, capital: float = CAPITAL) -> dict:
+    """Une position à la fois, tout le capital fictif engagé ; le capital est libéré à l'instant de sortie effectif ; plus
+    d'achat sous le plancher de 10 € (même unité que le capital)."""
+    kept = sorted((r for r in rows if r["exclu"] is None), key=lambda r: r["entree_ms"])
+    wealth, free_at, trades, curve, stopped = capital, -1, 0, [capital], None
+    for r in kept:
+        if r["entree_ms"] <= free_at:
+            continue
+        if wealth < FLOOR_EUR:
+            stopped = stopped or r["entree_ms"]
+            continue
+        wealth *= 1 + r["rendements"][rule_name]
+        free_at = r["sorties_ms"][rule_name]
+        trades += 1
+        curve.append(wealth)
+    span_weeks = (kept[-1]["entree_ms"] - kept[0]["entree_ms"]) / (7 * DAY) if len(kept) > 1 else 0
+    peak = np.maximum.accumulate(curve)
+    return {"capital_initial": capital, "capital_final": float(wealth), "transactions": trades, "semaines": round(span_weeks, 1),
+            "taux_hebdomadaire_geometrique": float((wealth / capital) ** (1 / span_weeks) - 1) if span_weeks > 0 and wealth > 0 else None,
+            "drawdown_max": float((1 - np.array(curve) / peak).max()),
+            "arret_sous_le_plancher": _day(stopped) if stopped else None}
+
+
+def summarize_v2(rows: list[dict]) -> dict:
+    kept = [r for r in rows if r["exclu"] is None]
+    frame = pd.DataFrame([{"code": r["code"], **r["rendements"]} for r in kept])
+    stress = pd.DataFrame([r["rendements_stress"] for r in kept])
+    years = pd.Series([_day(r["entree_ms"])[:4] for r in kept])
+    tests = {k: annonces.sign_flip_test(frame.assign(neg=-frame[k]), "neg") for k in EXITS}  # H1 : moyenne > 0
+    holm = essais.holm([t["p_unilaterale"] for t in tests.values()])
+    out = {"evenements_mesures": len(kept), "annonces": int(frame["code"].nunique()),
+           "exclusions": pd.Series([r["exclu"] for r in rows if r["exclu"]]).value_counts().to_dict(), "regles": {}}
+    for (name, rule), h in zip(EXITS.items(), holm):
+        x = frame[name].to_numpy(float)
+        held = np.array([(r["sorties_ms"][name] - r["entree_ms"]) / 3_600_000 for r in kept])
+        t = tests[name]
+        out["regles"][name] = {"regle": list(rule), **describe(x), "test": "permutation des signes par annonce, H1 : moyenne > 0",
+                               "tirages": t["tirages"], "tirages_au_moins_aussi_extremes": t["tirages_au_moins_aussi_extremes"],
+                               "p_unilaterale": t["p_unilaterale"], "p_holm": h, "positive_holm_5pct": bool(h < ALPHA),
+                               "moyenne_couts_doubles": float(stress[name].mean()), "duree_mediane_h": float(np.median(held)),
+                               "moyenne_par_annee": {y: float(x[(years == y).to_numpy()].mean()) for y in sorted(years.unique())},
+                               "portefeuille_30_eur": portfolio_v2(kept, name)}
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Nouvelles cotations Binance : sorties causales et asymétrie (simulation exclusive)")
     ap.add_argument("--cache", default="data/scalp-cache")
     ap.add_argument("--out", default="research/scalp-v1/cotations-v1.json")
     ap.add_argument("--trials", default="research/scalp-v1/trials.jsonl")
     ap.add_argument("--last", default="2026-08-31", help="dernière date de publication retenue")
+    ap.add_argument("--v2", action="store_true", help="version 2 corrigée (ordres posés, sorties sans rétrodatation, durée effective)")
     args = ap.parse_args(argv)
     t0 = time.time()
     last_ms = int(datetime.strptime(args.last, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000) + DAY - 1
     with httpx.Client(timeout=60, follow_redirects=True, headers={"User-Agent": "sentinelle-simulation"}) as client:
         events, n_catalog = listing_events(client, args.cache, last_ms)
-        rows = study(events, args.cache, client)
-    res = summarize(rows)
-    out = {"schema": "scalp-cotations-v1", "status": "historique autorisé ; simulation exclusive ; aucune règle modifiée ; préenregistré",
+        rows = (study_v2 if args.v2 else study)(events, args.cache, client)
+    res = (summarize_v2 if args.v2 else summarize)(rows)
+    if args.v2:
+        args.out = args.out.replace("cotations-v1", "cotations-v2")
+    out = {"schema": "scalp-cotations-v2" if args.v2 else "scalp-cotations-v1", "status": "historique autorisé ; simulation exclusive ; aucune règle modifiée ; préenregistré",
            "catalogue": {"articles": n_catalog, "annonces_de_cotation_au_comptant": len(events)},
            "parametres": {"delai_d_entree_min": ENTRY_DELAY, "horizon_max_h": HORIZON // 60, "cout_par_cote": SIDE, "cout_stress_par_cote": STRESS,
                           "capital_fictif": CAPITAL, "derniere_publication": args.last},
@@ -255,7 +386,7 @@ def main(argv=None):
     print(json.dumps({k: {m: v[m] for m in ("moyenne", "mediane", "part_gagnante", "p_holm")} for k, v in res["regles"].items()}, ensure_ascii=False))
     if args.trials:
         with open(args.trials, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "engine": "cotations-v1", "kind": "result",
+            fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "engine": "cotations-v2" if args.v2 else "cotations-v1", "kind": "result",
                                  "evenements_mesures": res["evenements_mesures"], "exclusions": res["exclusions"],
                                  "regles": {k: {m: v[m] for m in ("moyenne", "mediane", "part_gagnante", "p_holm", "moyenne_couts_doubles")}
                                             for k, v in res["regles"].items()}}, ensure_ascii=False) + "\n")
