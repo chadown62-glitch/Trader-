@@ -135,6 +135,106 @@ def cluster_bootstrap_mean(frame: pd.DataFrame, col: str, draws: int = BOOT, see
             "p_unilaterale": float((means >= 0).mean()), "evenements": int(len(frame)), "annonces": len(groups)}
 
 
+# -- version 2 (revue indépendante du 28 novembre sur c94517c ; la v1, son préenregistrement et ses résultats restent archivés)
+def window_returns_v2(bars: pd.DataFrame, publish_ms: int) -> dict | None:
+    """Entrée à l'ouverture de la première minute entière après la publication ; sorties aux clôtures 1 h et 24 h plus
+    tard ; dérive antérieure sur les 24 h qui s'achèvent à la clôture de la dernière minute entièrement antérieure à la
+    publication (aucun prix postérieur à la publication dans la fenêtre « avant »)."""
+    pm = publish_ms // MINUTE * MINUTE  # début de la minute qui contient la publication
+    t0 = pm + MINUTE
+
+    def at(t, col):
+        v = bars[col].get(t)
+        return float(v) if v is not None and np.isfinite(v) else None
+    entry, h1, d1 = at(t0, "o"), at(t0 + HOUR - MINUTE, "c"), at(t0 + DAY - MINUTE, "c")
+    pre_start, pre_end = at(pm - DAY, "o"), at(pm - MINUTE, "c")
+    if entry is None or h1 is None or d1 is None:
+        return None
+    return {"log_1h": np.log(h1 / entry), "log_24h": np.log(d1 / entry), "simple_1h": h1 / entry - 1, "simple_24h": d1 / entry - 1,
+            "log_avant_24h": np.log(pre_end / pre_start) if pre_start and pre_end else None}
+
+
+def window_days(publish_ms: int) -> list[str]:
+    pm = publish_ms // MINUTE * MINUTE
+    return sorted({datetime.fromtimestamp(t / 1000, tz=timezone.utc).strftime("%Y-%m-%d") for t in (pm - DAY, pm, pm + MINUTE + DAY)})
+
+
+def event_study_v2(events: list[dict], cache, client) -> list[dict]:
+    rows = []
+    for ev in events:
+        pm = ev["publication_ms"] // MINUTE * MINUTE
+        try:
+            data.guard(pm - DAY, pm + MINUTE + DAY)
+        except data.ReservedPeriodError:
+            rows += [{**ev, "jeton": tk, "exclu": "période réservée"} for tk in ev["jetons"]]
+            continue
+        days = window_days(ev["publication_ms"])
+        btc = minute_bars("BTCUSDT", days, cache, client)
+        b = window_returns_v2(btc, ev["publication_ms"]) if btc is not None else None
+        for tk in ev["jetons"]:
+            bars = minute_bars(f"{tk}USDT", days, cache, client)
+            r = window_returns_v2(bars, ev["publication_ms"]) if bars is not None else None
+            if r is None or b is None:
+                rows.append({**ev, "jeton": tk, "exclu": "pas de paire USDT cotée sur la fenêtre"})
+                continue
+            row = {**ev, "jeton": tk, "exclu": None, **{f"{k}_jeton": v for k, v in r.items()}, **{f"{k}_btc": v for k, v in b.items()}}
+            for h in ("1h", "24h"):
+                row[f"log_ecart_{h}"] = r[f"log_{h}"] - b[f"log_{h}"]  # différence des log-rendements
+                row[f"ecart_relatif_{h}"] = (1 + r[f"simple_{h}"]) / (1 + b[f"simple_{h}"]) - 1  # rendement relatif simple
+            row["log_ecart_avant_24h"] = (r["log_avant_24h"] - b["log_avant_24h"]) if r["log_avant_24h"] is not None and b["log_avant_24h"] is not None else None
+            rows.append(row)
+    return rows
+
+
+def sign_flip_test(frame: pd.DataFrame, col: str, draws: int = BOOT, seed: int = SEED) -> dict:
+    """Test de permutation des signes par annonce, unilatéral (moyenne < 0) : sous H0, l'effet de chaque annonce est
+    symétrique autour de 0 ; tous les jetons d'une annonce changent de signe ensemble. p = (1 + k) / (1 + B), où k est
+    le nombre de tirages au moins aussi négatifs que la moyenne observée."""
+    g = frame.groupby("code")[col]
+    sums, n = g.sum().to_numpy(), int(g.count().sum())
+    observed = float(sums.sum() / n)
+    rng = np.random.default_rng(seed)
+    signs = rng.choice((-1.0, 1.0), size=(draws, len(sums)))
+    stats = signs @ sums / n
+    k = int((stats <= observed + 1e-15).sum())
+    return {"methode": "permutation des signes par annonce (H0 : effets d'annonce symétriques autour de 0)", "statistique": observed,
+            "tirages": draws, "tirages_au_moins_aussi_extremes": k, "p_unilaterale": (1 + k) / (1 + draws), "annonces": len(sums), "evenements": n}
+
+
+def cluster_interval(frame: pd.DataFrame, col: str, draws: int = BOOT, seed: int = SEED) -> list[float]:
+    """Intervalle percentile à 95 % de la moyenne par rééchantillonnage des annonces (description, pas un test)."""
+    groups = [x[col].to_numpy() for _, x in frame.groupby("code")]
+    rng = np.random.default_rng(seed)
+    means = [np.concatenate([groups[i] for i in rng.integers(0, len(groups), len(groups))]).mean() for _ in range(draws)]
+    return [float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))]
+
+
+def summarize_v2(rows: list[dict]) -> dict:
+    frame = pd.DataFrame(rows)
+    kept = frame[frame["exclu"].isna()]
+    tests = []
+    for h, label in (("24h", "H1v2 écart de rendement contre le BTC à 24 h < 0"), ("1h", "H2v2 écart de rendement contre le BTC à 1 h < 0")):
+        col = f"log_ecart_{h}"
+        ci = cluster_interval(kept, col)
+        mean_log = float(kept[col].mean())
+        tests.append({"test": label, **sign_flip_test(kept, col), "moyenne_des_log_ecarts": mean_log,
+                      "ecart_geometrique_relatif": float(np.exp(mean_log) - 1), "ic95_log_ecart": ci,
+                      "ic95_ecart_geometrique": [float(np.exp(ci[0]) - 1), float(np.exp(ci[1]) - 1)],
+                      "moyenne_des_ecarts_relatifs_simples": float(kept[f"ecart_relatif_{h}"].mean()),
+                      "moyenne_des_rendements_simples_bruts_des_jetons": float(kept[f"simple_{h}_jeton"].mean()),
+                      "mediane_des_log_ecarts": float(kept[col].median())})
+    for t, ph in zip(tests, essais.holm([t["p_unilaterale"] for t in tests])):
+        t["p_holm"], t["significatif_holm_5pct"] = float(ph), bool(ph < 0.05)
+    pre = kept.dropna(subset=["log_ecart_avant_24h"])
+    return {"evenements": int(len(frame)), "evenements_mesures": int(len(kept)), "annonces": int(kept["code"].nunique()) if len(kept) else 0,
+            "exclusions": frame["exclu"].value_counts().to_dict() if len(frame) else {},
+            "derive_avant_publication_24h": {"moyenne_des_log_ecarts": float(pre["log_ecart_avant_24h"].mean()) if len(pre) else None,
+                                             "ecart_geometrique_relatif": float(np.exp(pre["log_ecart_avant_24h"].mean()) - 1) if len(pre) else None,
+                                             "evenements": int(len(pre))},
+            "tests": tests,
+            "lecture": "écarts de rendement d'un jeton contre le BTC entre l'ouverture qui suit la publication et une clôture ultérieure ; ce ne sont ni le P&L d'un portefeuille ni une sortie immédiatement exécutable"}
+
+
 def probe(client: httpx.Client, url: str, **kw) -> dict:
     try:
         r = client.get(url, timeout=20, **kw)
@@ -168,8 +268,11 @@ def main(argv=None):
     ap.add_argument("--cache", default="data/scalp-cache")
     ap.add_argument("--out", default="research/scalp-v1/annonces-v1.json")
     ap.add_argument("--trials", default="research/scalp-v1/trials.jsonl")
+    ap.add_argument("--v2", action="store_true", help="version 2 corrigée (fenêtre antérieure, unités, test de permutation des signes)")
     args = ap.parse_args(argv)
     t0 = time.time()
+    if args.v2:
+        return main_v2(args, t0)
     with httpx.Client(timeout=60, follow_redirects=True, headers={"User-Agent": "sentinelle-simulation"}) as client:
         cat = client.get(f"{CMS}/list/query", params={"type": 1, "pageNo": 1, "pageSize": 1}).json()["data"]["catalogs"]
         totals = {c["catalogId"]: c.get("total") for c in cat}
@@ -213,6 +316,33 @@ def main(argv=None):
         with open(args.trials, "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "engine": "annonces-v1", "retraits": out["retraits"],
                                  "tests": {t["test"]: {"moyenne": t["moyenne"], "p_holm": t["p_holm"]} for t in tests}}, ensure_ascii=False, default=float) + "\n")
+    return out
+
+
+def main_v2(args, t0) -> dict:
+    """Mêmes annonces et mêmes jetons que la v1 (catalogue 161), mesures corrigées ; résultat écrit à côté de la v1."""
+    with httpx.Client(timeout=60, follow_redirects=True, headers={"User-Agent": "sentinelle-simulation"}) as client:
+        delist = list_catalog(client, 161)
+        events = []
+        for a in delist:
+            parsed = tokens_of(a["title"])
+            if parsed and parsed[0]:
+                events.append({**a, "jetons": parsed[0], "retrait_le": parsed[1], **detail(client, a["code"])})
+        rows = event_study_v2(events, Path(args.cache), client)
+    res = summarize_v2(rows)
+    out = {"schema": "scalp-annonces-v2", "status": "corrige la v1 (archivée) ; historique autorisé ; aucune collecte prospective ; aucune règle modifiée",
+           "annonces_du_catalogue": len(delist), "annonces_de_retrait_au_comptant": len(events), **res, "evenements_detail": rows,
+           "seconds": round(time.time() - t0)}
+    target = Path(args.out.replace("annonces-v1", "annonces-v2"))
+    target.write_text(json.dumps(out, ensure_ascii=False, default=float) + "\n", encoding="utf-8")
+    print(json.dumps({k: v for k, v in res.items() if k != "lecture"}, ensure_ascii=False, default=float))
+    if args.trials:
+        with open(args.trials, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "engine": "annonces-v2", "kind": "result",
+                                 "evenements_mesures": res["evenements_mesures"], "derive_avant_publication_24h": res["derive_avant_publication_24h"],
+                                 "tests": {t["test"]: {k: t[k] for k in ("ecart_geometrique_relatif", "moyenne_des_log_ecarts", "tirages",
+                                                                          "tirages_au_moins_aussi_extremes", "p_unilaterale", "p_holm")} for t in res["tests"]}},
+                                ensure_ascii=False, default=float) + "\n")
     return out
 
 
