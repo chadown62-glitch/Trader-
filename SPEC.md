@@ -716,13 +716,17 @@ Le propriétaire fixe les hypothèses de recherche ci-dessous. Ce ne sont **ni d
 - **Phase 1 — memecoins seuls.**
   - Capital fictif de départ : 30 €.
   - Palier de passage à la phase 2 : 500 € fictifs.
-  - Cible de recherche : +6 % net par semaine. À ce rythme composé, 30 € deviennent 500 € en environ 48 semaines ; cela représente environ ×21 par an.
-  - Faisabilité à 30 € : la vague 1 multi-actifs (#205) montre qu'un capital de 30 € ne peut pas être réparti en huit poches. La phase 1 suppose donc une ou deux positions à la fois, au-dessus des minima d'ordre et après les frais fixes de réseau.
+  - Réserve de liquidités : maintenue **dès les 30 € initiaux**. Les positions sont dimensionnées sur le capital restant après réserve.
+  - Cible de recherche : +6 % net par semaine, mesurée sur la part investie (assiette avant réserve). À ce rythme composé, 30 € atteignent 500 € après 48,28 semaines théoriques, soit un franchissement à la 49e semaine entière ; cela représente environ ×20,6 sur 52 semaines.
+  - Faisabilité à 30 €.
+    - La vague 1 multi-actifs (#205) montre seulement qu'un capital de 30 € ne peut pas être réparti en huit poches. Elle ne démontre pas la faisabilité d'un ou deux lots sur Solana.
+    - Une ou deux positions à la fois restent donc une **hypothèse**.
+    - **Aucune entrée** n'est prise si, après la réserve, les frais aller-retour (réseau compris), la liquidité, les minima d'ordre et le budget de risque, aucun lot entier admissible ne passe.
 - **Phase 2 — portefeuille mixte.**
   - Budget : 30 % memecoins, 70 % multi-actifs.
   - Cibles de recherche : +3 à +4 % net par semaine sur la poche memecoin ; +1,3 à +1,5 % sur le reste.
-  - Pour le portefeuille, cela fait environ +2 % par semaine, soit ×2,5 à ×3,2 par an.
-  - Une réserve de liquidités est maintenue.
+  - Pour la part entièrement investie (assiette avant réserve), la pondération 30/70 donne +1,81 à +2,25 % par semaine, soit ×2,54 à ×3,18 sur 52 semaines (approximation à poids constants).
+  - La réserve de liquidités de la phase 1 est maintenue ; elle réduit d'autant le rendement du portefeuille entier.
   - Drawdown global visé : 10 %.
 - **Protections : aucun assouplissement.** Restent obligatoires :
   - le veto anti-rug et les gardiens existants ;
