@@ -164,11 +164,15 @@ def test_peak_refuses_safe_drawdown_and_ignores_unproven_legacy_marks():
 
 
 @pytest.mark.parametrize("invalid", ["old", "future", "unknown", "bad_price"])
-def test_high_quote_cannot_poison_persistent_peak_or_prevent_stop(db, monkeypatch, invalid):
+def test_high_quote_cannot_poison_persistent_peak_or_prevent_stop(tmp_path, monkeypatch, invalid):
     from tests.test_memecoin_engine import entered
 
-    feed, clock, step, _ = entered(db)
-    high = step(60, priceUsd="3")["peak_equity_usd"]
+    from sentinelle.storage.db import Database
+
+    path = tmp_path / "session.sqlite"
+    db = Database(path)
+    _, _, step, _ = entered(db)
+    high = step(60, priceUsd="30")["peak_equity_usd"]
     assert high > 30.
     quote = sim.quote
 
@@ -188,7 +192,15 @@ def test_high_quote_cannot_poison_persistent_peak_or_prevent_stop(db, monkeypatc
     assert stored["peak_equity_usd"] == high
     stored["profile"] = "SAFE"
     db.set_meta(sim.KEY, json.dumps(stored))
-    step(60, priceUsd="0.50")
+    at_stop = step(60, priceUsd="0.50")
+    assert at_stop["equity"] <= .9 * high
     state = step(60, priceUsd="0.49")
     assert any(f["side"] == "sell" and f["detail"] == "stop_loss" for f in state["activity"])
     assert state["peak_equity_usd"] == high
+    db.close()
+    reopened = Database(path)
+    try:
+        restored, _ = sim.load(reopened)
+        assert restored["peak_equity_usd"] == high and not restored["positions"]
+    finally:
+        reopened.close()
