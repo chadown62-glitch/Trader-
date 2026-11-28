@@ -44,6 +44,11 @@ conditions suivantes. Une candidate n'est pas une promotion.
 - drawdown du portefeuille ≤ 10 % ;
 - rendement géométrique hebdomadaire > 0.
 
+Version 1.1 (réserve de la revue du 28 novembre sur c3af778, préenregistrée avant calcul) : une position encore ouverte à
+la dernière heure de l'historique n'est plus exclue (l'exclusion dépendait d'une information postérieure à l'entrée : la
+position ne se clôturait pas avant la fin des données) ; elle est vendue à la dernière clôture, frais compris, et
+marquée comme clôture forcée. La version 1.0 reste rejouable (--version 1.0) et ses résultats sont archivés.
+
 Lancement : python -m sentinelle.scalp.flux_memecoins --cache data/scalp-cache
 """
 
@@ -72,6 +77,8 @@ CAPITAL_EUR, FLOOR_EUR, INVEST_SHARE = 30.0, 10.0, 0.80
 TARGET_WEEK, TARGET_DD, ALPHA, BOOT, SEED = 0.06, 0.10, 0.05, 5000, 20261128
 EXITS = ("X1_integrale", "X2_progressive", "X3_suiveur_adaptatif", "X4_protection", "X5_demande_disparue")
 MAX_HOLD_H, X1_HOLD_H = 72, 24
+VERSIONS = {"1.0": "exclure", "1.1": "marquer"}  # traitement d'une position encore ouverte à la fin de l'historique
+VERSION = "1.1"
 FIELDS = ("o", "h", "l", "c", "v", "tb", "cote")
 
 
@@ -146,12 +153,14 @@ def _next_quoted(q, i):
     return i
 
 
-def run_exit(f: dict, k: int, policy: str, side: float, stake_eur: float = CAPITAL_EUR * INVEST_SHARE) -> dict | None:
+def run_exit(f: dict, k: int, policy: str, side: float, stake_eur: float = CAPITAL_EUR * INVEST_SHARE,
+             end: str = VERSIONS[VERSION]) -> dict | None:
     """Une position achetée à l'ouverture de la première heure cotée ≥ k, pour une mise de 1. Renvoie :
     - le rendement net et les heures d'entrée et de sortie ;
     - les frais d'achat et de vente, en fraction de la mise ;
     - la valeur marquée à chaque clôture horaire, de l'entrée à la sortie, pour le drawdown.
-    Renvoie None si les données s'arrêtent avant la sortie."""
+    Une position encore ouverte à la fin des données est exclue (None) en version 1.0 (end="exclure") ; en version 1.1
+    (end="marquer"), elle est vendue à la dernière clôture, frais compris, avec « fin_historique » vrai."""
     o, h, lo, c, atr, q, fading = f["o"], f["h"], f["l"], f["c"], f["atr"], f["quoted"], f["fading"]
     n = len(c)
     k = _next_quoted(q, k)
@@ -214,9 +223,15 @@ def run_exit(f: dict, k: int, policy: str, side: float, stake_eur: float = CAPIT
             pending = True
         i += 1
     else:
-        return None  # position non clôturée à la fin des données : exclue
+        if end == "exclure":
+            return None  # version 1.0 : position non clôturée à la fin des données, exclue
+        i = n - 1  # version 1.1 : vendue à la dernière clôture (cotée : la clôture d'une heure non cotée la reprend)
+        sell(c[i], 1.0)
+        marks[-1] = state["cash"]
+        return {"entree": k, "sortie": i, "rendement": state["cash"] - 1.0, "frais_achat": side, "frais_vente": state["sell_fees"],
+                "marques": np.array(marks), "fin_historique": True}
     return {"entree": k, "sortie": i, "rendement": state["cash"] - 1.0, "frais_achat": side, "frais_vente": state["sell_fees"],
-            "marques": np.array(marks)}
+            "marques": np.array(marks), "fin_historique": False}
 
 
 # -- test ------------------------------------------------------------------------------------------------------------
@@ -240,7 +255,7 @@ def _week(t_ms) -> str:
     return pd.Timestamp(int(t_ms), unit="ms").strftime("%G-%V")
 
 
-def study(feats: dict[str, dict], side: float = SIDE) -> dict:
+def study(feats: dict[str, dict], side: float = SIDE, end: str = VERSIONS[VERSION]) -> dict:
     """Par sortie : chaque événement d'un jeton, une position à la fois par jeton. Par événement : rendement brut à 24 h
     (ouverture t + 1 → clôture t + 24) et écart au rendement inconditionnel à 24 h du même jeton (toutes les heures)."""
     rows = {x: [] for x in EXITS}
@@ -254,11 +269,12 @@ def study(feats: dict[str, dict], side: float = SIDE) -> dict:
             for i in idx:
                 if i + 1 <= free:
                     continue
-                r = run_exit(f, i + 1, x, side)
+                r = run_exit(f, i + 1, x, side, end=end)
                 if r is None:
                     continue
                 rows[x].append({"jeton": name, "t": int(t[i]), "code": f"{name}-{_week(t[i])}", "rendement": r["rendement"],
-                                "frais": r["frais_achat"] + r["frais_vente"], "duree_h": int(r["sortie"] - r["entree"] + 1)})
+                                "frais": r["frais_achat"] + r["frais_vente"], "duree_h": int(r["sortie"] - r["entree"] + 1),
+                                "fin_historique": r["fin_historique"]})
                 free = r["sortie"]
         for i in idx:
             if i + 24 < len(c):
@@ -286,7 +302,7 @@ def trade_metrics(rows: list[dict]) -> dict:
 
 
 # -- portefeuille de 30 € ------------------------------------------------------------------------------------------------
-def portfolio(feats: dict[str, dict], policy: str, side: float = SIDE) -> dict:
+def portfolio(feats: dict[str, dict], policy: str, side: float = SIDE, end: str = VERSIONS[VERSION]) -> dict:
     """Une position à la fois sur l'ensemble des jetons, 80 % du capital engagé, achat refusé sous 10 € ; équité
     marquée à chaque clôture horaire ; semaines (dimanche) sur le capital total, liquidités comprises."""
     events = sorted((int(f["t"][i]), name, int(i)) for name, f in feats.items() for i in np.flatnonzero(f["event"]))
@@ -297,7 +313,7 @@ def portfolio(feats: dict[str, dict], policy: str, side: float = SIDE) -> dict:
     invested = np.zeros(len(hours), bool)
     wealth, free_from, filled, refused = CAPITAL_EUR, t0, 0, 0
     buy_fees = sell_fees = 0.0
-    pnl, by_token = [], {}
+    pnl, by_token, forced = [], {}, 0
     for t, name, i in events:
         if t < free_from:
             continue
@@ -306,9 +322,10 @@ def portfolio(feats: dict[str, dict], policy: str, side: float = SIDE) -> dict:
             refused += 1
             continue
         f = feats[name]
-        r = run_exit(f, i + 1, policy, side, stake)
+        r = run_exit(f, i + 1, policy, side, stake, end=end)
         if r is None:
             continue
+        forced += r["fin_historique"]
         ha, hb = (int(np.searchsorted(hours, f["t"][j])) for j in (r["entree"], r["sortie"]))
         equity[filled:ha] = wealth
         equity[ha:hb + 1] = wealth - stake + stake * r["marques"]
@@ -334,7 +351,7 @@ def portfolio(feats: dict[str, dict], policy: str, side: float = SIDE) -> dict:
     p = np.array(pnl)
     return {"capital_final_eur": final, "capital_minimum_eur": float(eq.min()), "semaines": n_weeks,
             "geometrique_hebdomadaire": geo, "drawdown_max": dd,
-            "transactions": int(len(p)), "achats_refuses_sous_10_eur": refused,
+            "transactions": int(len(p)), "clotures_forcees_fin_historique": int(forced), "achats_refuses_sous_10_eur": refused,
             "frais_eur": {"achat": buy_fees, "vente": sell_fees, "total": buy_fees + sell_fees},
             "semaines_positives": int((wr > 1e-12).sum()), "semaines_negatives": int((wr < -1e-12).sum()),
             "semaines_sans_position": int((~exposed).sum()), "part_du_temps_investie": float(invested.mean()),
@@ -347,8 +364,9 @@ def portfolio(feats: dict[str, dict], policy: str, side: float = SIDE) -> dict:
             "ecart_a_la_cible_points": float((geo - TARGET_WEEK) * 100)}
 
 
-def evaluate(feats: dict[str, dict]) -> dict:
-    base, stress = study(feats, SIDE), study(feats, STRESS)
+def evaluate(feats: dict[str, dict], version: str = VERSION) -> dict:
+    end = VERSIONS[version]
+    base, stress = study(feats, SIDE, end), study(feats, STRESS, end)
     tests = [{"test": f"rendement net moyen par transaction > 0 ({x})", **sign_flip_test(pd.DataFrame(base["par_sortie"][x]), "rendement")}
              for x in EXITS]
     fwd = pd.DataFrame(base["a_24h"])
@@ -358,8 +376,10 @@ def evaluate(feats: dict[str, dict]) -> dict:
     exits, candidates = {}, []
     for x, test in zip(EXITS, tests):
         m, ms = trade_metrics(base["par_sortie"][x]), trade_metrics(stress["par_sortie"][x])
-        pf, pf2 = portfolio(feats, x, SIDE), portfolio(feats, x, STRESS)
+        pf, pf2 = portfolio(feats, x, SIDE, end), portfolio(feats, x, STRESS, end)
         exits[x] = {**m, "esperance_nette_couts_doubles": ms["esperance_nette"], "portefeuille_30_eur": pf, "portefeuille_30_eur_couts_doubles": pf2}
+        if end == "marquer":
+            exits[x]["clotures_forcees_fin_historique"] = int(sum(r["fin_historique"] for r in base["par_sortie"][x]))
         if (test["significatif_holm_5pct"] and (ms["esperance_nette"] or 0) > 0 and pf["drawdown_max"] <= TARGET_DD
                 and pf["geometrique_hebdomadaire"] > 0):
             candidates.append(x)
@@ -374,21 +394,28 @@ def main(argv=None):
     ap.add_argument("--cache", default="data/scalp-cache")
     ap.add_argument("--out", default="research/scalp-v1/flux-memecoins-v1.json")
     ap.add_argument("--trials", default="research/scalp-v1/trials.jsonl")
+    ap.add_argument("--version", choices=sorted(VERSIONS), default=VERSION)
     args = ap.parse_args(argv)
     t0 = time.time()
     with httpx.Client(timeout=120, follow_redirects=True, headers={"User-Agent": "sentinelle-simulation"}) as client:
         frames = {n: fr.loc[: last_hour_ms()] for n, fr in load(args.cache, client).items()}
-    res = evaluate({n: features(fr) for n, fr in frames.items()})
+    res = evaluate({n: features(fr) for n, fr in frames.items()}, args.version)
     series = {n: {"symbole": TOKENS[n][0], "debut": pd.Timestamp(int(fr.index[0]), unit="ms").strftime("%Y-%m-%d %H:%M"),
                   "fin": pd.Timestamp(int(fr.index[-1]), unit="ms").strftime("%Y-%m-%d %H:%M"), "heures": int(len(fr)),
                   "heures_cotees": int(fr["cote"].sum()), "sha256": fingerprint(fr)} for n, fr in frames.items()}
-    out = {"schema": "scalp-flux-memecoins-v1", "version": "1.0",
+    out = {"schema": "scalp-flux-memecoins-v1", "version": args.version, "fin_historique": VERSIONS[args.version],
            "status": "préenregistré ; historique de marché centralisé (Binance), pas de pools Solana ; simulation exclusive ; aucune promotion",
            "parametres": {"volume": VOLUME_JUMP, "part_acheteuse": BUY_SHARE, "variation_heure": list(HOUR_MOVE), "variation_24h_max": DAY_MOVE_MAX,
                           "part_acheteuse_disparition": FADING_SHARE, "cout_par_cote": SIDE, "stress": STRESS, "capital_eur": CAPITAL_EUR,
                           "part_engagee": INVEST_SHARE, "plancher_eur": FLOOR_EUR, "cible_hebdomadaire": TARGET_WEEK, "drawdown_vise": TARGET_DD,
                           "tirages": BOOT, "graine": SEED},
            "series": series, **res, "seconds": round(time.time() - t0)}
+    previous = json.loads(Path(args.out).read_text(encoding="utf-8")) if Path(args.out).exists() else None
+    archives = dict(previous.get("archives", {})) if previous else {}
+    if previous and previous.get("version") != args.version:  # résultats de l'autre version conservés intégralement
+        archives[previous["version"]] = {k: v for k, v in previous.items() if k != "archives"}
+    if archives:
+        out["archives"] = archives
     Path(args.out).write_text(json.dumps(out, ensure_ascii=False, default=float) + "\n", encoding="utf-8")
     summary = {x: {k: v["portefeuille_30_eur"][k] for k in ("geometrique_hebdomadaire", "drawdown_max", "transactions", "capital_final_eur")}
                | {"esperance_nette": v["esperance_nette"], "esperance_couts_doubles": v["esperance_nette_couts_doubles"]}
@@ -396,7 +423,8 @@ def main(argv=None):
     print(json.dumps({"sorties": summary, "tests": [(t["test"], t["p_unilaterale"], t["p_holm"]) for t in res["tests"]]}, ensure_ascii=False))
     if args.trials:
         with open(args.trials, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "engine": "flux-memecoins-v1", "kind": "result",
+            engine = "flux-memecoins-v1" if args.version == "1.0" else f"flux-memecoins-v{args.version}"
+            fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "engine": engine, "kind": "result",
                                  "sorties": summary, "candidates": res["candidates_observation_prospective"],
                                  "tests": {t["test"]: {"k": t["tirages_au_moins_aussi_extremes"], "B": t["tirages"], "p_unilaterale": t["p_unilaterale"],
                                                        "p_holm": t["p_holm"]} for t in res["tests"]}},

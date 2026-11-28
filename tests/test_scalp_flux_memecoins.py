@@ -176,3 +176,34 @@ def test_main_writes_the_results_and_the_six_holm_tests(monkeypatch, tmp_path):
     assert saved["schema"] == "scalp-flux-memecoins-v1" and len(saved["tests"]) == 6 and set(saved["sorties"]) == set(F.EXITS)
     assert all("p_holm" in t for t in out["tests"]) and json.loads((tmp_path / "t.jsonl").read_text(encoding="utf-8"))["kind"] == "result"
     assert saved["candidates_observation_prospective"] == []
+
+
+# -- version 1.1 (réserve de la revue sur c3af778 : positions non clôturées en fin d'historique) ------------------------
+def test_v1_1_sells_an_open_position_at_the_last_close_where_v1_0_excluded_it():
+    f, k = _path(np.full(10, 1.02), o=np.r_[1.0, np.full(9, 1.02)], h=np.full(10, 1.021), lo=np.r_[0.999, np.full(9, 1.019)])
+    assert F.run_exit(f, k, "X1_integrale", F.SIDE, end="exclure") is None  # 10 heures seulement : jamais clôturée
+    r = F.run_exit(f, k, "X1_integrale", F.SIDE, end="marquer")
+    assert r["fin_historique"] and r["sortie"] == len(f["c"]) - 1 and len(r["marques"]) == len(f["c"]) - k
+    assert r["rendement"] == pytest.approx(1.02 * (1 - F.SIDE) ** 2 - 1) and r["marques"][-1] == pytest.approx(1 + r["rendement"])
+    closed = F.run_exit(*_path(np.full(40, 1.0)), "X1_integrale", F.SIDE, end="marquer")
+    assert closed["fin_historique"] is False
+
+
+def test_v1_1_counts_the_forced_close_in_the_portfolio_and_v1_0_is_unchanged():
+    frame = _event_frame(n=310, at=300)  # l'événement tombe 9 heures avant la fin des données
+    feats = {"AAA": F.features(frame)}
+    old, new = F.portfolio(feats, "X1_integrale", F.SIDE, "exclure"), F.portfolio(feats, "X1_integrale", F.SIDE, "marquer")
+    assert old["transactions"] == 0 and old["capital_final_eur"] == pytest.approx(30.0)
+    assert new["transactions"] == 1 and new["clotures_forcees_fin_historique"] == 1
+    assert new["capital_final_eur"] == pytest.approx(30 + 24 * ((1 - F.SIDE) ** 2 - 1))  # prix plat après l'événement
+
+
+def test_main_keeps_the_previous_version_results_in_full(monkeypatch, tmp_path):
+    frames = {n: _event_frame(n=600, at=300 + 40 * i) for i, n in enumerate(F.TOKENS)}
+    monkeypatch.setattr(F, "load", lambda *a, **k: frames)
+    out = tmp_path / "r.json"
+    first = F.main(["--out", str(out), "--trials", "", "--version", "1.0"])
+    F.main(["--out", str(out), "--trials", ""])
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert saved["version"] == "1.1" and saved["fin_historique"] == "marquer"
+    assert saved["archives"]["1.0"]["sorties"] == json.loads(json.dumps(first["sorties"], default=float))
