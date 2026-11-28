@@ -415,6 +415,32 @@ def refresh_round_trip(client, asset, now):
     return {"loss": loss, "measured_ms": now * 1000, "refreshed": True, "error": error}
 
 
+def observed_peak(state):
+    """Largest verified net session equity in USD. Legacy curves did not verify reception age."""
+    saved = state.get("peak_equity_usd")
+    if _finite(saved) and saved > 0:
+        return max(saved, state.get("initial", INITIAL))
+    return state.get("initial", INITIAL)
+
+
+def record_peak(state, points, clock):
+    peak = observed_peak(state)
+    status, current = valuation(state)
+    now_ms = int(clock() * 1000)
+    for pos in state["positions"].values():
+        point = points.get(pos["mint"], {})
+        if pos.get("marked_at") != point.get("ts") or not fresh_receipt(point, now_ms):
+            status = "stale"
+            break
+    state["peak_equity_usd"] = max(peak, current) if status == "validated" and _finite(current) else peak
+
+
+def fresh_receipt(point, now_ms):
+    received = point.get("received_ms")
+    return (type(received) is int and 0 <= now_ms - received <= MAX_QUOTE_AGE_S * 1000
+            and bool(point.get("source_sha256")) and bool(point.get("pool_sha256")))
+
+
 def profile_refusal(state, asset, point):
     """``None`` when the session's profile admits a new entry on this observation; otherwise why not. Only the limits
     stricter than the hard caps are checked here: at the hard cap itself the fleet and the Guardian keep deciding, with
@@ -426,6 +452,9 @@ def profile_refusal(state, asset, point):
     if (profile.session_loss_stop < rc.MEMECOIN_MAX_SESSION_LOSS
             and sizing_equity(state) <= (1 - profile.session_loss_stop) * state.get("initial", INITIAL)):
         return f"profil {profile.id} : perte de session au-delà de {100 * profile.session_loss_stop:.0f} %"
+    peak = observed_peak(state)
+    if peak > state.get("initial", INITIAL) and sizing_equity(state) <= peak * (1 - profile.session_loss_stop):
+        return f"profil {profile.id} : recul depuis le sommet validé de {peak:.2f} USD"
     if profile.min_liquidity_usd > established_pools.MIN_LIQUIDITY_USD and not (
             _finite(point.get("liquidity_usd")) and point["liquidity_usd"] >= profile.min_liquidity_usd):
         return f"profil {profile.id} : liquidité sous {profile.min_liquidity_usd:,.0f} $".replace(",", " ")
@@ -825,6 +854,7 @@ def report(state, wallets):
         "asset_domain": DOMAIN,
         "currency": "USD",
         "initial_capital": state.get("initial", INITIAL),
+        "peak_equity_usd": observed_peak(state),
         "cash": state["cash"],
         "equity": last if status == "validated" else None,
         "last_marked_equity": last,
@@ -1116,6 +1146,12 @@ def tick(hub, db, bus):
             state["errors"].append({"mint": mint, "reason": str(exc)})
             trace["quotes"][mint] = {"error": str(exc)[:200]}
         assets[mint]["checked"] = now
+    # A cached or undated reply can neither mark a lot nor credit cash via a sale.
+    now_ms = int(client.clock() * 1000)
+    for mint, point in list(points.items()):
+        if not fresh_receipt(point, now_ms):
+            trace["quotes"][mint]["error"] = "réception périmée, future ou sans provenance"
+            del points[mint]
     state["stale_marks"] = sorted(held - points.keys() if network is not None else held)
     executed = {f["order_id"] for f in state["fills"] if f.get("order_id")}
     marked = set()
@@ -1135,6 +1171,7 @@ def tick(hub, db, bus):
     for pos in state["positions"].values():
         if pos["mint"] not in marked:
             pos.setdefault("unavailable_since", now)
+    record_peak(state, points, client.clock)  # all available marks and protective sales precede new entries
     gate = entry_gate(state, now, network, regime)  # written rules: transient valuation outage, market regime
     # Phase 2: safety re-check, pending entries, then new decisions (filled on a later observation, never on this one).
     for mint, point in points.items():
@@ -1204,12 +1241,14 @@ def tick(hub, db, bus):
         _resolve(state, oid, "expired", "aucune cotation postérieure valide dans les 10 minutes", now)
     # Valuation after processing: a lot not re-marked on a fresh quote this tick is stale.
     state["stale_marks"] = sorted({p["mint"] for p in state["positions"].values()} - marked)
+    record_peak(state, points, client.clock)
     state["entry_gate"] = entry_gate(state, now, network, regime)
     state["revision"] += 1
     state["curve"].append({"ts": now, "equity": None if state["stale_marks"] else equity(state),
                            "floor": sizing_equity(state), "last_known": known_equity(state)})
     status, _ = valuation(state)
     trace.update(revision=state["revision"], ts=now, asset_domain=DOMAIN, network_fee_usd=network, market_regime=regime,
+                 peak_equity_usd=state["peak_equity_usd"],
                  decided=sorted(o for o, order in orders.items() if order["decided_at"] == now),
                  **state.pop("_cycle"),  # resolved orders and fleet decisions of this cycle, never capped
                  fills=state["fills"][start:], errors=state["errors"], curve_point=state["curve"][-1],
