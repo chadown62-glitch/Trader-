@@ -64,7 +64,11 @@ R2_PUBLISHED = {"return_pct": 358.5298576055033, "max_drawdown_pct": 21.27342537
 # Version 1.1 (audit de GPT Work sur d6a7d29, préenregistrée) : le capital initial est le premier sommet du drawdown ; un
 # jour sans rendement R2 est compté comme couverture manquante (dates publiées), jamais comme du cash ; R2 rapide (#137),
 # témoin principal, est ajouté sur sa fenêtre commune. La 1.0 reste rejouable (--version 1.0).
-VERSIONS, VERSION = ("1.0", "1.1"), "1.1"
+# Version 1.2 (réexamen de GPT Work sur 075f578, préenregistrée) : une valeur présente mais non finie (NaN) est comptée comme
+# une valeur absente, et toute valeur manquante rend la comparaison indéterminée (jamais un apport favorable) ; le risque est
+# mesuré sur la grille commune la plus fine, bornes comprises (union des instants observés des deux poches, valeur connue
+# à chaque instant), distinct du drawdown hebdomadaire. La 1.1 reste rejouable (--version 1.1).
+VERSIONS, VERSION = ("1.0", "1.1", "1.2"), "1.2"
 RAPIDE_WINDOW = ("2024-09-02", "2026-08-31")
 R2_RAPIDE_PUBLISHED = {"return_pct": 14.44206103382999, "max_drawdown_pct": 8.93675667063989, "trades": 437}
 
@@ -199,12 +203,33 @@ def daily(eq_hourly: pd.Series) -> pd.Series:
     return pd.Series(d.to_numpy(), index=np.asarray(days, dtype=int))
 
 
+def fine_path(a: pd.Series, b: pd.Series, t0: pd.Timestamp, t1: pd.Timestamp, a0: float, b0: float) -> pd.DataFrame:
+    """Grille commune la plus fine, bornes comprises : l'union des instants observés de ``a`` et ``b`` dans [t0, t1], plus t0
+    et t1 ; à chaque instant, la dernière valeur connue de chaque poche (``a0``, ``b0`` avant sa première observation)."""
+    idx = a.index.union(b.index)
+    idx = idx[(idx >= t0) & (idx <= t1)].union(pd.DatetimeIndex([t0, t1]))
+    asof = lambda s, first: s.reindex(s.index.union(idx)).ffill().reindex(idx).fillna(first)  # noqa: E731
+    return pd.DataFrame({"a": asof(a[~a.index.duplicated(keep="last")], a0), "b": asof(b[~b.index.duplicated(keep="last")], b0)})
+
+
+def risk(combo: pd.Series, alone: pd.Series, capital: float) -> dict:
+    """Drawdowns de la combinaison et du témoin seul, sur toute la courbe (grille fine) et aux seules fins de semaine."""
+    week = lambda s: s.resample("W-SUN").last().dropna()  # noqa: E731
+    dd = lambda s: curve_stats(s, capital)["drawdown_max"]  # noqa: E731
+    return {"points": int(len(combo)), "debut": str(combo.index[0]), "fin": str(combo.index[-1]),
+            "drawdown_toute_la_courbe": {"combine_30_eur": dd(combo), "temoin_seul_30_eur": dd(alone)},
+            "drawdown_hebdomadaire": {"combine_30_eur": dd(week(combo)), "temoin_seul_30_eur": dd(week(alone))}}
+
+
 def combine(x5_sleeve: pd.Series, r2_returns: pd.Series, start_ms: int, end_ms: int, sleeve: float = SLEEVE_EUR) -> dict:
     """Deux poches sans rééquilibrage : R2 (15 €) et X5 (15 €, plancher de 10 € réel). Mesures sur la fenêtre commune."""
     d0, d1 = start_ms // DAY_MS, end_ms // DAY_MS
     x5 = daily(x5_sleeve).loc[d0:d1]
     missing = x5.index.difference(r2_returns.index)  # jours sans rendement R2 : couverture manquante, jamais du cash
-    r = r2_returns.loc[d0:d1].reindex(x5.index).fillna(0.0)
+    present = r2_returns.loc[d0:d1].reindex(x5.index)
+    nan_present = present.index[present.isna() & present.index.isin(r2_returns.index)]  # présents mais non finis (1.2)
+    x5_nan = x5.index[x5.isna()]  # jour sans valeur de la poche X5 (1.2)
+    r = present.fillna(0.0)
     r2_eq = sleeve * (1 + r).cumprod()
     total = x5 + r2_eq
     as_time = lambda s: pd.Series(s.to_numpy(), index=pd.to_datetime(s.index.to_numpy() * DAY_MS, unit="ms"))  # noqa: E731
@@ -219,6 +244,22 @@ def combine(x5_sleeve: pd.Series, r2_returns: pd.Series, start_ms: int, end_ms: 
         "geometrique_points": float((out["combine_30_eur"]["geometrique_hebdomadaire"] - out["r2_seul_30_eur"]["geometrique_hebdomadaire"]) * 100),
         "drawdown_points": float((out["combine_30_eur"]["drawdown_max"] - out["r2_seul_30_eur"]["drawdown_max"]) * 100)}
     out["apport_marginal_favorable"] = bool(out["apport_marginal"]["geometrique_points"] >= 0 and out["apport_marginal"]["drawdown_points"] <= 0)
+    if VERSION not in ("1.0", "1.1"):
+        day = lambda d: str(pd.Timestamp(int(d) * DAY_MS, unit="ms").date())  # noqa: E731
+        out["couverture_r2_manquante"] |= {"nan_presents": int(len(nan_present)), "dates_nan": [day(d) for d in nan_present[:50]]}
+        out["valeurs_x5_manquantes"] = {"jours": int(len(x5_nan)), "dates": [day(d) for d in x5_nan[:50]]}
+        # grille fine : chaque heure de la poche X5 ; R2 n'a qu'un rendement par jour, acquis à la dernière heure du jour
+        r2_t = pd.Series(r2_eq.to_numpy(), index=pd.to_datetime(r2_eq.index.to_numpy() * DAY_MS + DAY_MS - F.HOUR_MS, unit="ms"))
+        t0, t1 = pd.Timestamp(start_ms, unit="ms"), pd.Timestamp(end_ms, unit="ms")
+        path = fine_path(x5_sleeve.loc[t0:t1], r2_t, t0, t1, sleeve, sleeve)
+        out["risque"] = {"grille": "horaire (poche X5) ; R2 marqué à son dernier rendement journalier connu", **risk(path["a"] + path["b"], 2 * path["b"], 2 * sleeve)}
+        out["apport_marginal"]["drawdown_toute_la_courbe_points"] = float(
+            (out["risque"]["drawdown_toute_la_courbe"]["combine_30_eur"] - out["risque"]["drawdown_toute_la_courbe"]["temoin_seul_30_eur"]) * 100)
+        gaps = len(missing) + len(nan_present) + len(x5_nan)
+        out["comparaison"] = "indéterminée : valeurs manquantes" if gaps else "déterminée"
+        out["apport_marginal_favorable"] = None if gaps else bool(
+            out["apport_marginal"]["geometrique_points"] >= 0 and out["apport_marginal"]["drawdown_points"] <= 0
+            and out["apport_marginal"]["drawdown_toute_la_courbe_points"] <= 0)
     return out
 
 
@@ -256,10 +297,25 @@ def combine_curves(x5_sleeve: pd.Series, witness: pd.Series, start: str, end: st
     corr = float(ra.corr(rb)) if len(ra) > 2 and ra.std() > 0 and rb.std() > 0 else None
     out = {"temoin_seul_30_eur": curve_stats(alone, 2 * sleeve), "combine_30_eur": curve_stats(combo, 2 * sleeve),
            "correlation_hebdomadaire": corr, "semaines_marquees": int(len(grid))}
+    if VERSION not in ("1.0", "1.1"):  # grille fine bornes comprises : le chemin, pas seulement les lundis
+        t0, t1 = pd.Timestamp(start), pd.Timestamp(end) + pd.Timedelta(days=1) - pd.Timedelta(milliseconds=1)
+        path = fine_path(x5_sleeve, witness, t0, t1, sleeve, float(witness.iloc[0]))
+        nan = int(path.isna().to_numpy().sum() + (~np.isfinite(x5_sleeve.loc[t0:t1].to_numpy(float))).sum()
+                  + (~np.isfinite(witness.loc[t0:t1].to_numpy(float))).sum())
+        fa, fb = path["a"] / sleeve, path["b"] / _at(witness, t0)
+        combo_f, alone_f = sleeve * fa + sleeve * fb, 2 * sleeve * fb
+        out["marquage_du_lundi"] = {"temoin_seul_30_eur": out.pop("temoin_seul_30_eur"), "combine_30_eur": out.pop("combine_30_eur")}
+        out["temoin_seul_30_eur"], out["combine_30_eur"] = curve_stats(alone_f, 2 * sleeve), curve_stats(combo_f, 2 * sleeve)
+        out["risque"] = {"grille": "union des instants observés des deux poches (heures de X5, sorties de R2 rapide), bornes comprises",
+                         **risk(combo_f, alone_f, 2 * sleeve)}
+        out["valeurs_manquantes"] = nan
+        out["comparaison"] = "indéterminée : valeurs manquantes" if nan else "déterminée"
     out["apport_marginal"] = {
         "geometrique_points": float((out["combine_30_eur"]["geometrique_hebdomadaire"] - out["temoin_seul_30_eur"]["geometrique_hebdomadaire"]) * 100),
         "drawdown_points": float((out["combine_30_eur"]["drawdown_max"] - out["temoin_seul_30_eur"]["drawdown_max"]) * 100)}
     out["apport_marginal_favorable"] = bool(out["apport_marginal"]["geometrique_points"] >= 0 and out["apport_marginal"]["drawdown_points"] <= 0)
+    if out.get("valeurs_manquantes"):
+        out["apport_marginal_favorable"] = None
     return out
 
 
@@ -346,10 +402,12 @@ def main(argv=None):
     summary = {"x5": {k: res["x5"][k] for k in ("transactions", "esperance_nette", "esperance_nette_couts_doubles", "intervalle_95_esperance_nette")},
                "tests": {t["test"]: {"k": t["tirages_au_moins_aussi_extremes"], "B": t["tirages"], "p": t["p_unilaterale"], "p_holm": t["p_holm"]} for t in res["tests"]},
                "portefeuille_30_eur": {k: res["portefeuille_x5_30_eur"][k] for k in ("geometrique_hebdomadaire", "drawdown_max", "transactions", "capital_final_eur")},
-               "combinaison": {k: res["combinaison_avec_r2"][k] for k in ("r2_seul_30_eur", "combine_30_eur", "correlation_hebdomadaire_x5_r2", "apport_marginal")},
+               "combinaison": {k: res["combinaison_avec_r2"][k] for k in ("r2_seul_30_eur", "combine_30_eur", "correlation_hebdomadaire_x5_r2", "apport_marginal",
+                                                                          "risque", "comparaison", "couverture_r2_manquante") if k in res["combinaison_avec_r2"]},
                "replication": res["replication"], "candidate": res["candidate_observation_prospective"]}
     if "avec_r2_rapide" in res:
-        summary["avec_r2_rapide"] = {k: res["avec_r2_rapide"][k] for k in ("temoin_seul_30_eur", "combine_30_eur", "correlation_hebdomadaire", "apport_marginal")}
+        summary["avec_r2_rapide"] = {k: res["avec_r2_rapide"][k] for k in ("temoin_seul_30_eur", "combine_30_eur", "correlation_hebdomadaire", "apport_marginal",
+                                                                         "risque", "comparaison", "marquage_du_lundi") if k in res["avec_r2_rapide"]}
     print(json.dumps(summary, ensure_ascii=False, default=float))
     if args.trials:
         with open(args.trials, "a", encoding="utf-8") as fh:

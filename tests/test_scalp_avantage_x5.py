@@ -130,3 +130,56 @@ def test_v1_1_two_sleeves_with_r2_rapide_are_marked_each_monday():
     assert out["temoin_seul_30_eur"]["capital_final_eur"] == pytest.approx(30 * 1.1, rel=1e-6)
     assert out["combine_30_eur"]["capital_final_eur"] == pytest.approx(15 + 15 * 1.1, rel=1e-6)
     assert not out["apport_marginal_favorable"] and out["correlation_hebdomadaire"] is None
+
+
+# -- version 1.2 (réexamen de GPT Work sur 075f578) ----------------------------------------------------------------------
+def test_v1_2_a_present_nan_makes_the_comparison_undetermined():
+    start, end = T0, T0 + 9 * A.DAY_MS + 23 * F.HOUR_MS
+    hours = pd.to_datetime(np.arange(start, end + F.HOUR_MS, F.HOUR_MS), unit="ms")
+    days = np.arange(start // A.DAY_MS, end // A.DAY_MS + 1)
+    r = np.full(len(days), 0.01)
+    r[[2, 6]] = np.nan  # présents dans l'index, mais non finis
+    out = A.combine(pd.Series(15.0, index=hours), pd.Series(r, index=days), start, end)
+    assert out["couverture_r2_manquante"]["jours"] == 0 and out["couverture_r2_manquante"]["nan_presents"] == 2
+    assert out["comparaison"].startswith("indéterminée") and out["apport_marginal_favorable"] is None
+    full = A.combine(pd.Series(15.0, index=hours), pd.Series(0.01, index=days), start, end)
+    assert full["comparaison"] == "déterminée" and full["apport_marginal_favorable"] is False
+
+
+def test_v1_2_the_fine_grid_sees_the_intraweek_drawdown_of_the_review():
+    t = pd.to_datetime(["2024-09-02 00:00", "2024-09-04 00:00", "2024-09-08 12:00", "2024-09-09 00:00", "2024-09-16 00:00"])
+    witness = pd.Series([1.0, 0.6, 1.0, 1.0, 1.0], index=t)  # 30 → 18 le mercredi → 30 avant le lundi
+    x5 = pd.Series(15.0, index=pd.date_range("2024-09-02", "2024-09-16 23:00", freq="h"))
+    out = A.combine_curves(x5, witness, "2024-09-02", "2024-09-16")
+    assert out["marquage_du_lundi"]["temoin_seul_30_eur"]["drawdown_max"] == 0.0  # la grille des lundis ne voit rien
+    assert out["risque"]["drawdown_toute_la_courbe"]["temoin_seul_30_eur"] == pytest.approx(0.40)
+    assert out["temoin_seul_30_eur"]["drawdown_max"] == pytest.approx(0.40)
+    assert out["risque"]["drawdown_toute_la_courbe"]["combine_30_eur"] == pytest.approx(0.20)  # 15 € plats + 15 € → 9 €
+    assert out["risque"]["fin"] == "2024-09-16 23:59:59.999000" and out["comparaison"] == "déterminée"
+
+
+def test_v1_2_an_intraday_drop_of_the_x5_sleeve_is_on_the_fine_grid_only():
+    start, end = T0, T0 + 2 * A.DAY_MS + 23 * F.HOUR_MS
+    hours = pd.to_datetime(np.arange(start, end + F.HOUR_MS, F.HOUR_MS), unit="ms")
+    x5 = pd.Series(15.0, index=hours)
+    x5.iloc[30] = 9.0  # 15 → 9 € à midi le deuxième jour, revenu à 15 € à la clôture
+    days = np.arange(start // A.DAY_MS, end // A.DAY_MS + 1)
+    out = A.combine(x5, pd.Series(0.0, index=days), start, end)
+    assert out["combine_30_eur"]["drawdown_max"] == 0.0  # clôtures journalières
+    assert out["risque"]["drawdown_toute_la_courbe"]["combine_30_eur"] == pytest.approx(0.20)
+    assert out["apport_marginal_favorable"] is False and out["risque"]["points"] == len(hours)
+
+
+def test_v1_2_a_nan_in_the_witness_curve_is_undetermined_and_the_1_1_replay_is_unchanged(monkeypatch):
+    t = pd.date_range("2024-09-02", "2024-09-30", freq="D")
+    rapide = pd.Series(np.linspace(1.0, 1.1, len(t)), index=t)
+    x5 = pd.Series(15.0, index=t)
+    bad = rapide.copy()
+    bad.iloc[5] = np.nan
+    out = A.combine_curves(x5, bad, "2024-09-02", "2024-09-30")
+    assert out["valeurs_manquantes"] == 1 and out["apport_marginal_favorable"] is None
+    monkeypatch.setattr(A, "VERSION", "1.1")
+    old = A.combine_curves(x5, rapide, "2024-09-02", "2024-09-30")
+    assert "risque" not in old and old["semaines_marquees"] == 5
+    assert "risque" not in A.combine(pd.Series(15.0, index=pd.to_datetime(np.arange(T0, T0 + A.DAY_MS, F.HOUR_MS), unit="ms")),
+                                     pd.Series(0.0, index=[T0 // A.DAY_MS]), T0, T0 + 23 * F.HOUR_MS)
