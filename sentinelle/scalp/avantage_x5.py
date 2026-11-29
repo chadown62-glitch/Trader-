@@ -106,7 +106,7 @@ def restrict(feats: dict[str, dict], start_ms: int, end_ms: int) -> dict[str, di
 
 # -- portefeuille avec courbe ------------------------------------------------------------------------------------------
 def portfolio_curve(feats: dict[str, dict], capital: float = F.CAPITAL_EUR, policy: str = POLICY, side: float = F.SIDE,
-                    start_ms: int | None = None, end_ms: int | None = None) -> tuple[pd.Series, dict]:
+                    start_ms: int | None = None, end_ms: int | None = None, journal: list | None = None) -> tuple[pd.Series, dict]:
     """Même portefeuille que flux_memecoins.portfolio (v1.3 : une position à la fois, 80 % engagés, plancher de 10 €,
     lot ouvert en fin d'historique marqué et jamais encaissé), avec un capital libre et la courbe horaire marquée."""
     events = sorted((int(f["t"][i]), name, int(i)) for name, f in feats.items() for i in np.flatnonzero(f["event"]))
@@ -133,6 +133,12 @@ def portfolio_curve(feats: dict[str, dict], capital: float = F.CAPITAL_EUR, poli
         marks = wealth - stake + stake * r["marques"][: hb - ha + 1]
         equity[ha:hb + 1] = marks
         fees += stake * (r["frais_achat"] + r["frais_vente"])
+        if journal is not None:  # trace réutilisable (#219) : n'influe sur aucun calcul
+            journal.append({"jeton": name, "decision_ms": int(f["t"][i]), "entree_ms": int(f["t"][r["entree"]]),
+                            "sortie_ms": int(f["t"][r["sortie"]]), "mise_eur": float(stake),
+                            "frais_eur": float(stake * (r["frais_achat"] + r["frais_vente"])),
+                            "gain_eur": None if r.get("ouvert") else float(stake * r["rendement"]),
+                            "statut": "ouvert, marqué" if r.get("ouvert") else "clôturé"})
         if r.get("ouvert"):
             open_lot = {"jeton": name, "liquidites_eur": float(wealth - stake + stake * r["liquidites"]),
                         "valeur_du_lot_eur": float(stake * r["valeur_lot_ouvert"]), "statut": r["statut_fin"]}
@@ -263,7 +269,7 @@ def combine(x5_sleeve: pd.Series, r2_returns: pd.Series, start_ms: int, end_ms: 
     return out
 
 
-def r2_rapide(cache) -> tuple[pd.Series, dict]:
+def r2_rapide(cache, journal: list | None = None) -> tuple[pd.Series, dict]:
     """R2 rapide (#137) rejoué par le code publié (rapide, variante suiveuse, filtre des meneuses) : courbe normalisée."""
     from . import desk, rapide
 
@@ -276,6 +282,11 @@ def r2_rapide(cache) -> tuple[pd.Series, dict]:
     result = desk.run(cands, rapide.gate(cands, rapide.open_markets(closes, rules)), start, end)
     check = {"publie": R2_RAPIDE_PUBLISHED, "reproduit": {k: float(result["metrics"][k]) for k in R2_RAPIDE_PUBLISHED}}
     check["identique"] = all(abs(check["reproduit"][k] - v) < 1e-9 for k, v in R2_RAPIDE_PUBLISHED.items())
+    if journal is not None:  # ordres et tailles du témoin (#219), dans l'unité du moteur rapide
+        journal.extend({"symbole": p["symbol"], "setup": p["setup"], "decision_ms": int(p["decided_at"]), "sortie_ms": int(p["exit_ms"]),
+                        "notionnel": float(p["notional"]), "rendement_net": float(p["net_return"]), "pnl": float(p["pnl"])}
+                       for p in result["trades"])
+        journal.append({"capital_initial": float(result["capital"])})
     curve = sorted(result["curve"])
     eq = pd.Series([v for _, v in curve], index=pd.to_datetime([t for t, _ in curve], unit="ms"))
     return eq[~eq.index.duplicated(keep="last")] / result["capital"], check
@@ -316,6 +327,51 @@ def combine_curves(x5_sleeve: pd.Series, witness: pd.Series, start: str, end: st
     out["apport_marginal_favorable"] = bool(out["apport_marginal"]["geometrique_points"] >= 0 and out["apport_marginal"]["drawdown_points"] <= 0)
     if out.get("valeurs_manquantes"):
         out["apport_marginal_favorable"] = None
+    return out
+
+
+# -- traces réutilisables pour la comparaison commune de GPT Work (#219) ------------------------------------------------
+def _changes(eq: pd.Series) -> list[list]:
+    """Courbe sans perte : chaque instant où la valeur change, plus les deux bornes (valeur connue jusqu'au point suivant)."""
+    t = np.asarray((eq.index - pd.Timestamp("1970-01-01")) // pd.Timedelta(milliseconds=1), dtype="int64")
+    v = eq.to_numpy(float)
+    keep = np.r_[True, v[1:] != v[:-1]]
+    keep[-1] = True
+    return [[int(a), float(b)] for a, b in zip(t[keep], v[keep])]
+
+
+def _sha(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def traces(frames: dict[str, pd.DataFrame], r2_returns: pd.Series, rapide_cache: str = "") -> dict:
+    """Ordres et tailles, équité horodatée, calendrier et empreintes de X5 et des témoins, rejoués par le code publié."""
+    start, end = (_ms(x) for x in WINDOW)
+    feats = restrict({n: F.features(fr) for n, fr in frames.items()}, start, end)
+    out = {"conventions": {
+        "temps": "millisecondes UTC depuis 1970",
+        "equite": "[instant, valeur] à chaque changement, bornes comprises ; la valeur vaut jusqu'au point suivant",
+        "x5": "heure close ; lot ouvert en fin d'historique marqué, jamais encaissé (v1.3 de #215)",
+        "r2_annuel": "rendement du jour d acquis à la dernière heure UTC du jour d ; jour = numéro de jour depuis 1970",
+        "r2_rapide": "courbe réalisée aux seules sorties de transactions (desk.run) ; capital et notionnels dans l'unité du moteur",
+        "cash": "30 € constants"}}
+    for key, capital, (a, b) in (("x5_portefeuille_30_eur", F.CAPITAL_EUR, (start, end)), ("x5_poche_15_eur", SLEEVE_EUR, (start, end)),
+                                 ("x5_poche_15_eur_fenetre_r2_rapide", SLEEVE_EUR, (_ms(RAPIDE_WINDOW[0] + " 00:00"), _ms(RAPIDE_WINDOW[1] + " 23:00")))):
+        journal = []
+        eq, stats = portfolio_curve(restrict(feats, a, b), capital=capital, start_ms=a, end_ms=b, journal=journal)
+        out[key] = {"capital_initial_eur": capital, "debut_ms": a, "fin_ms": b, "ordres": journal, "equite": _changes(eq),
+                    "statistiques": {k: stats[k] for k in ("capital_final_eur", "geometrique_hebdomadaire", "drawdown_max", "transactions")}}
+    d0, d1 = start // DAY_MS, end // DAY_MS
+    r = r2_returns.loc[d0:d1]
+    out["r2_annuel"] = {"jours": [int(d) for d in r.index], "rendements": [float(x) for x in r.to_numpy(float)],
+                        "nan_presents": int(r.isna().sum()), "equite_30_eur": [float(x) for x in 30 * np.cumprod(1 + r.fillna(0).to_numpy(float))]}
+    if rapide_cache:
+        journal = []
+        eq, check = r2_rapide(rapide_cache, journal)
+        out["r2_rapide"] = {"fenetre": list(RAPIDE_WINDOW), "controle": check, "capital_initial": journal.pop()["capital_initial"],
+                            "ordres": journal, "equite_normalisee": _changes(eq)}
+    out["cash"] = {"capital_eur": F.CAPITAL_EUR}
+    out["empreintes"] = {k: _sha(v) for k, v in out.items() if k != "conventions"}
     return out
 
 
@@ -369,6 +425,7 @@ def main(argv=None):
     ap.add_argument("--memecoins-cache", default="", help="cache de #215 : descriptif en échantillon, facultatif")
     ap.add_argument("--rapide-cache", default="", help="cache du moteur rapide (R2 rapide, #137), version 1.1")
     ap.add_argument("--version", choices=VERSIONS, default=VERSION)
+    ap.add_argument("--traces", default="", help="écrit les traces réutilisables (#219) dans ce fichier JSON, sans autre calcul")
     ap.add_argument("--out", default="research/scalp-v1/avantage-x5-v1.json")
     ap.add_argument("--trials", default="research/scalp-v1/trials.jsonl")
     args = ap.parse_args(argv)
@@ -385,6 +442,11 @@ def main(argv=None):
             r2, check = r2_series(args.r2_cache, client)
         memes = ({n: fr.loc[: F.last_hour_ms()] for n, fr in F.load(args.memecoins_cache, client).items()}
                  if args.memecoins_cache else None)
+    if args.traces:  # export seul : aucun résultat publié n'est recalculé ni modifié
+        tr = {"schema": "scalp-avantage-x5-traces-v1", "version": VERSION, "fenetre": list(WINDOW), "r2": check, **traces(frames, r2, args.rapide_cache)}
+        Path(args.traces).write_text(json.dumps(tr, ensure_ascii=False, default=float) + "\n", encoding="utf-8")
+        print(json.dumps(tr["empreintes"], ensure_ascii=False))
+        return tr
     res = evaluate(frames, r2, memes, rapide)
     series = {n: {"symbole": UNIVERSE[n][0], "debut": pd.Timestamp(int(fr.index[0]), unit="ms").strftime("%Y-%m-%d %H:%M"),
                   "fin": pd.Timestamp(int(fr.index[-1]), unit="ms").strftime("%Y-%m-%d %H:%M"), "heures_cotees": int(fr["cote"].sum()),

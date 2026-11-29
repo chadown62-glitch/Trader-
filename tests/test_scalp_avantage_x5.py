@@ -183,3 +183,19 @@ def test_v1_2_a_nan_in_the_witness_curve_is_undetermined_and_the_1_1_replay_is_u
     assert "risque" not in old and old["semaines_marquees"] == 5
     assert "risque" not in A.combine(pd.Series(15.0, index=pd.to_datetime(np.arange(T0, T0 + A.DAY_MS, F.HOUR_MS), unit="ms")),
                                      pd.Series(0.0, index=[T0 // A.DAY_MS]), T0, T0 + 23 * F.HOUR_MS)
+
+
+# -- traces réutilisables (#219) -----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("after", [1.05, 0.95])
+def test_the_trace_journal_changes_nothing_and_the_curve_is_lossless(after):
+    feats = _feats(after=after)
+    eq, p = A.portfolio_curve(feats)
+    journal = []
+    eq2, p2 = A.portfolio_curve(feats, journal=journal)
+    assert eq.equals(eq2) and p == p2
+    assert sum(j["statut"] == "clôturé" for j in journal) == p["transactions"]
+    assert sum(j["gain_eur"] for j in journal if j["gain_eur"] is not None) == pytest.approx(p["capital_final_eur"] - 30.0)
+    pts = A._changes(eq)
+    t = pd.to_datetime([a for a, _ in pts], unit="ms")
+    back = pd.Series([b for _, b in pts], index=t).reindex(eq.index, method="ffill")
+    assert np.array_equal(back.to_numpy(), eq.to_numpy()) and pts[0][0] < pts[-1][0] and len(pts) < len(eq)
