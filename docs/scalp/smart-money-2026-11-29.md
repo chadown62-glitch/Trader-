@@ -117,7 +117,17 @@ Une candidate n'est pas une promotion. Aucune optimisation rétroactive.
 
 Ce protocole fige tout ce que la section 3 laissait ouvert. Il sera recopié tel quel dans `research/scalp-v1/trials.jsonl`, avec l'empreinte du code, **après** l'autorisation de Dune et **avant** la première requête. Aucune valeur ne sera changée après la première requête.
 
-**Objectif de référence.** Celui du propriétaire du 29 novembre : +1,50 % géométrique net par semaine sur 30 €, drawdown ≤ 10 %. C'est un repère, jamais un critère de choix des paramètres. **Référence de comparaison : R2** (+0,42 % par semaine, drawdown 21 %, univers à la date, 2020 → 2026).
+**Objectif de référence.** Le premier palier fixé par le propriétaire le 29 novembre : +1,50 % géométrique net par semaine sur 30 €, sur le capital total réserve comprise, avec un drawdown d'au plus 10 %. C'est un repère, jamais un critère de choix des paramètres.
+
+**Témoins.** Ils ont été harmonisés selon l'ordre de reprise du 29 novembre.
+
+| Témoin | Rôle | Mesure publiée |
+|---|---|---|
+| **R2 rapide (#137)** : cassures horaires, stop suiveur, meneuses en tendance, 20 marchés | Principal | Sept. 2024 → août 2026 : +14,4 %, soit +0,13 % par semaine ; drawdown 8,9 % ; 437 transactions |
+| R2 annuel (#145) : sélection annuelle hors échantillon, univers à la date | Secondaire | 2020 → 2026 : +0,42 % par semaine ; drawdown 21 % |
+| CASH | Minimal | 0 % |
+
+Le test de SM1 (août 2026) tombe dans la fenêtre de R2 rapide : la comparaison porte sur ce mois-là et sur ses semaines.
 
 | Paramètre | Valeur figée | Raison |
 |---|---|---|
@@ -170,7 +180,15 @@ Le portefeuille de 30 €, les tests et le témoin sont calculés hors de Dune, 
 - le drawdown ;
 - les coûts payés ;
 - l'apport marginal sur le témoin ;
-- la distance à +1,50 % par semaine et l'écart à R2.
+- la distance à +1,50 % par semaine, et l'écart à R2 rapide, à R2 annuel et à CASH.
+
+**Limites de SM1 confirmées avant toute collecte.**
+- **Puissance faible.** Le test ne porte que sur un mois : moins de 30 signaux exécutables donnent un résultat « non concluant ». Même concluant, un mois ne valide pas une régularité hebdomadaire.
+- **Coûts.** À 12 €, l'aller-retour coûte environ 2,63 %. Il faut donc un gain brut de plus de 2,6 % par transaction avant tout bénéfice. C'est l'ordre de grandeur que X5 (#218) n'a pas atteint, même sur Binance à 0,25 %.
+- **Liquidité et impact non observés.** L'impact est fixé au plancher de 1 % du modèle du simulateur. Le rug et la non-revendabilité ne sont pas visibles dans la table : seul le contrôle Q3, fait par le RPC, et les vetos de M58 les approchent.
+- **Faisabilité à 30 €.** Une position à la fois, 12 € engagés. Une perte totale coûte 40 % du capital, incompatible avec le drawdown de 10 % visé, d'où le stop à −20 %. Un stop peut être sauté sur un pool qui s'effondre.
+- **Données dérivées.** `dex_solana.trades` est construite par Spellbook : sa date de début n'est pas publiée, et la couverture de PumpSwap n'est pas vérifiée.
+- **Autorisation.** Aucune collecte sans votre accord sur le compte Dune, ses conditions et le budget.
 
 ### 3.2 Précisions demandées par la revue de GPT Work sur `003a9de`
 
