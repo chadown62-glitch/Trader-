@@ -54,6 +54,12 @@ qui sert au drawdown, est la valeur liquidative nette (frais de vente déduits) 
 des heures cotées ; une clôture forcée en fin d'historique indique si la dernière heure était cotée. Les versions 1.0 et
 1.1 restent rejouables (--version) et leurs résultats sont archivés.
 
+Version 1.3 (réexamen de GPT Work sur 54e86a8, préenregistrée avant calcul) : plus aucune vente en fin d'historique. Une
+position sans sortie cotée reste ouverte ; le portefeuille distingue les liquidités, la marque indicative (dernière heure
+cotée, frais de vente déduits, jamais encaissée) et la valeur réalisable indéterminée (dernière heure non cotée). Le
+verdict de chaque sortie est publié sous trois conventions : marque indicative (principale), lot ouvert valant zéro (pire
+cas) et exclusion (convention de la 1.0, pour comparaison), avec le nombre de lots ouverts. Versions 1.0 à 1.2 rejouables.
+
 Lancement : python -m sentinelle.scalp.flux_memecoins --cache data/scalp-cache
 """
 
@@ -85,8 +91,11 @@ MAX_HOLD_H, X1_HOLD_H = 72, 24
 # Traitement d'une position encore ouverte à la fin de l'historique, et valeur marquée pendant la détention :
 # 1.0 exclut la position ; 1.1 la vend à la dernière clôture ; 1.2 marque en plus chaque heure à la valeur liquidative
 # nette (frais de vente déduits) et inclut le masque des heures cotées dans l'empreinte des séries.
-VERSIONS = {"1.0": "exclure", "1.1": "marquer", "1.2": "marquer_net"}
-VERSION = "1.2"
+# 1.3 ne vend plus rien en fin d'historique : sans sortie cotée, le lot reste ouvert ; on distingue les liquidités, la
+# marque indicative (dernière heure cotée) et la valeur réalisable indéterminée (dernière heure non cotée).
+VERSIONS = {"1.0": "exclure", "1.1": "marquer", "1.2": "marquer_net", "1.3": "conserver_ouvert"}
+VERSION = "1.3"
+OPEN_STATUS = {True: "marque indicative", False: "valeur réalisable indéterminée"}
 FIELDS = ("o", "h", "l", "c", "v", "tb", "cote")
 
 
@@ -169,8 +178,10 @@ def run_exit(f: dict, k: int, policy: str, side: float, stake_eur: float = CAPIT
     - le rendement net et les heures d'entrée et de sortie ;
     - les frais d'achat et de vente, en fraction de la mise ;
     - la valeur marquée à chaque clôture horaire, de l'entrée à la sortie, pour le drawdown.
-    Une position encore ouverte à la fin des données est exclue (None) en version 1.0 (end="exclure") ; en version 1.1
-    (end="marquer"), elle est vendue à la dernière clôture, frais compris, avec « fin_historique » vrai."""
+    Une position encore ouverte à la fin des données est exclue (None) en version 1.0 (end="exclure") ; en versions 1.1
+    et 1.2, elle est vendue à la dernière clôture, frais compris, avec « fin_historique » vrai ; en version 1.3
+    (end="conserver_ouvert"), rien n'est vendu : « ouvert » est vrai, « rendement » vaut la marque indicative et
+    « rendement_lot_ouvert_a_zero » ce qui est réellement encaissé."""
     o, h, lo, c, atr, q, fading = f["o"], f["h"], f["l"], f["c"], f["atr"], f["quoted"], f["fading"]
     n = len(c)
     k = _next_quoted(q, k)
@@ -186,7 +197,7 @@ def run_exit(f: dict, k: int, policy: str, side: float, stake_eur: float = CAPIT
         state["sell_fees"] += qty * unit * price * side
         state["held"] -= qty
 
-    net = end == "marquer_net"  # version 1.2 : la marque est la valeur liquidative nette des frais de vente
+    net = end in ("marquer_net", "conserver_ouvert")  # depuis la 1.2 : marque = valeur liquidative nette des frais de vente
 
     def mark(price):
         return state["cash"] + state["held"] * unit * price * ((1 - side) if net else 1.0)
@@ -237,6 +248,15 @@ def run_exit(f: dict, k: int, policy: str, side: float, stake_eur: float = CAPIT
     else:
         if end == "exclure":
             return None  # version 1.0 : position non clôturée à la fin des données, exclue
+        if end == "conserver_ouvert":  # version 1.3 : aucune vente sans sortie cotée ; le lot reste ouvert
+            quoted_last = bool(q[n - 1])
+            last_quote = int(np.flatnonzero(q[: n])[-1])
+            value = mark(c[last_quote])  # dernière clôture cotée, frais de vente déduits ; jamais encaissée
+            return {"entree": k, "sortie": n - 1, "rendement": value - 1.0, "rendement_lot_ouvert_a_zero": state["cash"] - 1.0,
+                    "frais_achat": side, "frais_vente": state["sell_fees"], "marques": np.array(marks),
+                    "fin_historique": True, "fin_historique_cotee": quoted_last, "ouvert": True,
+                    "statut_fin": OPEN_STATUS[quoted_last], "liquidites": state["cash"], "quantite_restante": state["held"],
+                    "valeur_lot_ouvert": value - state["cash"], "derniere_heure_cotee": last_quote}
         i = n - 1  # version 1.1 : vendue à la dernière clôture (cotée : la clôture d'une heure non cotée la reprend)
         sell(c[i], 1.0)
         marks[-1] = state["cash"]
@@ -284,9 +304,12 @@ def study(feats: dict[str, dict], side: float = SIDE, end: str = VERSIONS[VERSIO
                 r = run_exit(f, i + 1, x, side, end=end)
                 if r is None:
                     continue
+                opened = bool(r.get("ouvert", False))
                 rows[x].append({"jeton": name, "t": int(t[i]), "code": f"{name}-{_week(t[i])}", "rendement": r["rendement"],
                                 "frais": r["frais_achat"] + r["frais_vente"], "duree_h": int(r["sortie"] - r["entree"] + 1),
-                                "fin_historique": r["fin_historique"]})
+                                "fin_historique": r["fin_historique"], "ouvert": opened,
+                                "rendement_lot_ouvert_a_zero": r["rendement_lot_ouvert_a_zero"] if opened else r["rendement"],
+                                "statut_fin": r.get("statut_fin")})
                 free = r["sortie"]
         for i in idx:
             if i + 24 < len(c):
@@ -326,6 +349,7 @@ def portfolio(feats: dict[str, dict], policy: str, side: float = SIDE, end: str 
     wealth, free_from, filled, refused = CAPITAL_EUR, t0, 0, 0
     buy_fees = sell_fees = 0.0
     pnl, by_token, forced = [], {}, 0
+    open_lot, tail = None, None
     for t, name, i in events:
         if t < free_from:
             continue
@@ -337,19 +361,28 @@ def portfolio(feats: dict[str, dict], policy: str, side: float = SIDE, end: str 
         r = run_exit(f, i + 1, policy, side, stake, end=end)
         if r is None:
             continue
-        forced += r["fin_historique"]
         ha, hb = (int(np.searchsorted(hours, f["t"][j])) for j in (r["entree"], r["sortie"]))
         equity[filled:ha] = wealth
         equity[ha:hb + 1] = wealth - stake + stake * r["marques"]
         invested[ha:hb + 1] = True
-        gain = stake * r["rendement"]
-        wealth += gain
         buy_fees += stake * r["frais_achat"]
         sell_fees += stake * r["frais_vente"]
+        if r.get("ouvert"):  # version 1.3 : rien n'est encaissé ; le lot reste ouvert jusqu'à la fin des données
+            open_lot = {"jeton": name, "entree_utc": pd.Timestamp(int(f["t"][r["entree"]]), unit="ms").strftime("%Y-%m-%d %H:%M"),
+                        "mise_eur": float(stake), "liquidites_eur": float(wealth - stake + stake * r["liquidites"]),
+                        "valeur_du_lot_eur": float(stake * r["valeur_lot_ouvert"]), "statut": r["statut_fin"],
+                        "derniere_heure_cotee": bool(r["fin_historique_cotee"]),
+                        "derniere_cotation_utc": pd.Timestamp(int(f["t"][r["derniere_heure_cotee"]]), unit="ms").strftime("%Y-%m-%d %H:%M")}
+            filled, tail = hb + 1, float(equity[hb])
+            invested[hb + 1:] = True
+            break  # une position à la fois : aucun autre achat jusqu'à la fin des données
+        forced += r["fin_historique"]
+        gain = stake * r["rendement"]
+        wealth += gain
         pnl.append(gain)
         by_token[name] = by_token.get(name, 0.0) + gain
         filled, free_from = hb + 1, int(f["t"][r["sortie"]]) + HOUR_MS
-    equity[filled:] = wealth
+    equity[filled:] = wealth if tail is None else tail
     index = pd.to_datetime(hours, unit="ms")
     eq = pd.Series(equity, index=index)
     weekly = eq.resample("W-SUN").last()
@@ -361,7 +394,21 @@ def portfolio(feats: dict[str, dict], policy: str, side: float = SIDE, end: str 
     dd = float((1 - eq / eq.cummax()).max())
     yearly = eq.groupby(eq.index.year).last()
     p = np.array(pnl)
-    return {"capital_final_eur": final, "capital_minimum_eur": float(eq.min()), "semaines": n_weeks,
+    extra = {}
+    if end == "conserver_ouvert":  # liquidités, marque indicative et valeur réalisable indéterminée, jamais confondues
+        lot = open_lot["valeur_du_lot_eur"] if open_lot else 0.0
+        quoted = bool(open_lot and open_lot["derniere_heure_cotee"])
+        cash = open_lot["liquidites_eur"] if open_lot else float(wealth)
+        zero = eq.copy()
+        zero.iloc[-1] = cash  # sensibilité : le lot ouvert ne vaut rien à la fin
+        extra = {"composition_finale_eur": {"liquidites": cash, "marque_indicative": lot if quoted else 0.0,
+                                            "valeur_realisable_indeterminee": 0.0 if quoted or not open_lot else lot},
+                 "lots_ouverts_fin_historique": int(open_lot is not None), "lot_ouvert_fin_historique": open_lot,
+                 "sensibilite_lot_ouvert_a_zero": {
+                     "capital_final_eur": cash,
+                     "geometrique_hebdomadaire": float((cash / CAPITAL_EUR) ** (1 / n_weeks) - 1) if n_weeks and cash > 0 else -1.0,
+                     "drawdown_max": float((1 - zero / zero.cummax()).max())}}
+    return {**extra, "capital_final_eur": final, "capital_minimum_eur": float(eq.min()), "semaines": n_weeks,
             "geometrique_hebdomadaire": geo, "drawdown_max": dd,
             "transactions": int(len(p)), "clotures_forcees_fin_historique": int(forced), "achats_refuses_sous_10_eur": refused,
             "frais_eur": {"achat": buy_fees, "vente": sell_fees, "total": buy_fees + sell_fees},
@@ -374,6 +421,50 @@ def portfolio(feats: dict[str, dict], policy: str, side: float = SIDE, end: str 
             "semaines_pour_500_eur_au_rythme_mesure": float(np.log(500 / CAPITAL_EUR) / np.log1p(geo)) if geo > 0 else None,
             "cible_atteinte": bool(geo >= TARGET_WEEK and dd <= TARGET_DD),
             "ecart_a_la_cible_points": float((geo - TARGET_WEEK) * 100)}
+
+
+CONVENTIONS = ("marque_indicative", "lot_ouvert_a_zero", "exclusion")
+
+
+def _rows(rows: list[dict], convention: str) -> list[dict]:
+    """Transactions selon la convention appliquée aux lots encore ouverts en fin d'historique (version 1.3)."""
+    if convention == "exclusion":
+        return [r for r in rows if not r["ouvert"]]
+    if convention == "lot_ouvert_a_zero":
+        return [{**r, "rendement": r["rendement_lot_ouvert_a_zero"]} for r in rows]
+    return rows
+
+
+def sensitivity(feats: dict[str, dict], base: dict, stress: dict, fwd: pd.DataFrame, exits: dict) -> dict:
+    """Nombre de lots ouverts et verdict de chaque sortie sous trois conventions : marque indicative (principale), lot
+    ouvert valant zéro (pire cas), exclusion (convention de la 1.0, biaisée, pour comparaison). Holm recalculé sur les six
+    tests de chaque convention ; mêmes quatre conditions qu'au verdict principal."""
+    out = {"lots_ouverts_par_sortie": {x: {"etude_par_jeton": int(sum(r["ouvert"] for r in base["par_sortie"][x])),
+                                           "dont_derniere_heure_non_cotee": int(sum(r["ouvert"] and r["statut_fin"] == OPEN_STATUS[False]
+                                                                                    for r in base["par_sortie"][x])),
+                                           "portefeuille_30_eur": exits[x]["portefeuille_30_eur"]["lots_ouverts_fin_historique"]}
+                                       for x in EXITS}}
+    for conv in CONVENTIONS:
+        ps = [sign_flip_test(pd.DataFrame(_rows(base["par_sortie"][x], conv)), "rendement")["p_unilaterale"] for x in EXITS]
+        ps.append(sign_flip_test(fwd, "ecart")["p_unilaterale"])
+        holm = essais.holm(ps)
+        verdict = {}
+        for j, x in enumerate(EXITS):
+            e2 = trade_metrics(_rows(stress["par_sortie"][x], conv))["esperance_nette"]
+            if conv == "exclusion":
+                pf = portfolio(feats, x, SIDE, "exclure")
+                geo, dd = pf["geometrique_hebdomadaire"], pf["drawdown_max"]
+            else:
+                pf = exits[x]["portefeuille_30_eur"]
+                z = pf["sensibilite_lot_ouvert_a_zero"] if conv == "lot_ouvert_a_zero" else pf
+                geo, dd = z["geometrique_hebdomadaire"], z["drawdown_max"]
+            verdict[x] = {"p_unilaterale": float(ps[j]), "p_holm": float(holm[j]), "esperance_nette_couts_doubles": e2,
+                          "geometrique_hebdomadaire": geo, "drawdown_max": dd,
+                          "candidate": bool(holm[j] < ALPHA and (e2 or 0) > 0 and dd <= TARGET_DD and geo > 0)}
+        out[conv] = verdict
+    out["verdict_identique_sous_les_trois_conventions"] = {
+        x: len({out[c][x]["candidate"] for c in CONVENTIONS}) == 1 for x in EXITS}
+    return out
 
 
 def evaluate(feats: dict[str, dict], version: str = VERSION) -> dict:
@@ -390,12 +481,15 @@ def evaluate(feats: dict[str, dict], version: str = VERSION) -> dict:
         m, ms = trade_metrics(base["par_sortie"][x]), trade_metrics(stress["par_sortie"][x])
         pf, pf2 = portfolio(feats, x, SIDE, end), portfolio(feats, x, STRESS, end)
         exits[x] = {**m, "esperance_nette_couts_doubles": ms["esperance_nette"], "portefeuille_30_eur": pf, "portefeuille_30_eur_couts_doubles": pf2}
-        if end != "exclure":
+        if end == "conserver_ouvert":
+            exits[x]["lots_ouverts_fin_historique"] = int(sum(r["ouvert"] for r in base["par_sortie"][x]))
+        elif end != "exclure":
             exits[x]["clotures_forcees_fin_historique"] = int(sum(r["fin_historique"] for r in base["par_sortie"][x]))
         if (test["significatif_holm_5pct"] and (ms["esperance_nette"] or 0) > 0 and pf["drawdown_max"] <= TARGET_DD
                 and pf["geometrique_hebdomadaire"] > 0):
             candidates.append(x)
-    return {"evenements_par_jeton": {n: int(f["event"].sum()) for n, f in sorted(feats.items())},
+    extra = {"sensibilite_du_verdict": sensitivity(feats, base, stress, fwd, exits)} if end == "conserver_ouvert" else {}
+    return {**extra, "evenements_par_jeton": {n: int(f["event"].sum()) for n, f in sorted(feats.items())},
             "a_24h": {"evenements": int(len(fwd)), "brut_moyen": float(fwd["brut"].mean()) if len(fwd) else None,
                       "ecart_moyen": float(fwd["ecart"].mean()) if len(fwd) else None},
             "sorties": exits, "tests": tests, "candidates_observation_prospective": candidates}
@@ -414,7 +508,7 @@ def main(argv=None):
     res = evaluate({n: features(fr) for n, fr in frames.items()}, args.version)
     series = {n: {"symbole": TOKENS[n][0], "debut": pd.Timestamp(int(fr.index[0]), unit="ms").strftime("%Y-%m-%d %H:%M"),
                   "fin": pd.Timestamp(int(fr.index[-1]), unit="ms").strftime("%Y-%m-%d %H:%M"), "heures": int(len(fr)),
-                  "heures_cotees": int(fr["cote"].sum()), "sha256": fingerprint(fr, VERSIONS[args.version] == "marquer_net")}
+                  "heures_cotees": int(fr["cote"].sum()), "sha256": fingerprint(fr, VERSIONS[args.version] in ("marquer_net", "conserver_ouvert"))}
               for n, fr in frames.items()}
     out = {"schema": "scalp-flux-memecoins-v1", "version": args.version, "fin_historique": VERSIONS[args.version],
            "status": "préenregistré ; historique de marché centralisé (Binance), pas de pools Solana ; simulation exclusive ; aucune promotion",

@@ -207,7 +207,7 @@ def test_main_keeps_the_previous_version_results_in_full(monkeypatch, tmp_path):
     saved = json.loads(out.read_text(encoding="utf-8"))
     assert saved["version"] == "1.1" and saved["fin_historique"] == "marquer"
     assert saved["archives"]["1.0"]["sorties"] == json.loads(json.dumps(first["sorties"], default=float))
-    F.main(["--out", str(out), "--trials", ""])  # version 1.2 par défaut
+    F.main(["--out", str(out), "--trials", "", "--version", "1.2"])
     saved = json.loads(out.read_text(encoding="utf-8"))
     assert saved["version"] == "1.2" and set(saved["archives"]) == {"1.0", "1.1"}
     assert saved["archives"]["1.1"]["sorties"] == json.loads(json.dumps(second["sorties"], default=float))
@@ -244,3 +244,59 @@ def test_v1_2_fingerprint_changes_with_the_quoted_mask():
     b.iloc[-1, b.columns.get_loc("cote")] = False
     assert F.fingerprint(a) == F.fingerprint(b)  # empreinte v1.0 et v1.1, conservée pour leurs rejeux
     assert F.fingerprint(a, True) != F.fingerprint(b, True)
+
+
+# -- version 1.3 (réexamen de GPT Work sur 54e86a8 : aucun lot vendu sans sortie cotée) -----------------------------------
+def test_v1_3_keeps_the_terminal_lot_open_and_never_cashes_it():
+    frame = _flat_quoted()
+    r = F.run_exit(F.features(frame), 23, "X1_integrale", 0.001, end="conserver_ouvert")
+    assert r["ouvert"] and r["statut_fin"] == "marque indicative" and r["derniere_heure_cotee"] == 24
+    assert r["rendement"] == pytest.approx(0.999 ** 2 - 1)  # marque indicative nette, jamais encaissée
+    assert r["liquidites"] == 0.0 and r["rendement_lot_ouvert_a_zero"] == -1.0 and r["frais_vente"] == 0.0
+    frame.iloc[-1, frame.columns.get_loc("cote")] = False
+    frame.iloc[-1, frame.columns.get_loc("c")] = 5.0  # cours d'une heure non cotée : jamais lu
+    r = F.run_exit(F.features(frame), 23, "X1_integrale", 0.001, end="conserver_ouvert")
+    assert r["ouvert"] and r["statut_fin"] == "valeur réalisable indéterminée" and r["derniere_heure_cotee"] == 23
+    assert r["valeur_lot_ouvert"] == pytest.approx(0.999 ** 2) and r["frais_vente"] == 0.0
+    closed = F.run_exit(*_path(np.full(40, 1.0)), "X1_integrale", F.SIDE, end="conserver_ouvert")
+    assert not closed.get("ouvert", False) and closed["fin_historique"] is False
+
+
+def _terminal_event(last_quoted=True):
+    frame = _event_frame(n=310, at=300)  # l'événement tombe 9 heures avant la fin des données
+    if not last_quoted:
+        frame.iloc[-1, frame.columns.get_loc("cote")] = False
+    return {"AAA": F.features(frame)}
+
+
+@pytest.mark.parametrize("last_quoted", [True, False])
+def test_v1_3_portfolio_separates_cash_indicative_mark_and_undetermined_value(last_quoted):
+    feats = _terminal_event(last_quoted)
+    old = F.portfolio(feats, "X1_integrale", F.SIDE, "marquer_net")  # 1.2 : le lot est vendu et compté en liquidités
+    assert old["transactions"] == 1 and old["frais_eur"]["vente"] > 0
+    p = F.portfolio(feats, "X1_integrale", F.SIDE, "conserver_ouvert")
+    stake = 0.8 * 30
+    lot = stake * (1 - F.SIDE) * 1.01 * (1 - F.SIDE) / 1.01  # acheté à 1,01, marqué à 1,01, frais de vente déduits
+    assert p["transactions"] == 0 and p["lots_ouverts_fin_historique"] == 1
+    assert p["frais_eur"] == {"achat": pytest.approx(stake * F.SIDE), "vente": 0.0, "total": pytest.approx(stake * F.SIDE)}
+    comp = p["composition_finale_eur"]
+    assert comp["liquidites"] == pytest.approx(30 - stake)
+    assert comp["marque_indicative" if last_quoted else "valeur_realisable_indeterminee"] == pytest.approx(lot)
+    assert comp["valeur_realisable_indeterminee" if last_quoted else "marque_indicative"] == 0.0
+    assert p["capital_final_eur"] == pytest.approx(30 - stake + lot)  # équité marquée, jamais confondue avec le cash
+    assert p["lot_ouvert_fin_historique"]["statut"] == ("marque indicative" if last_quoted else "valeur réalisable indéterminée")
+    zero = p["sensibilite_lot_ouvert_a_zero"]
+    assert zero["capital_final_eur"] == pytest.approx(30 - stake) and zero["drawdown_max"] == pytest.approx(stake / 30, rel=1e-6)
+
+
+def test_v1_3_publishes_the_open_lots_and_the_verdict_under_three_conventions(monkeypatch, tmp_path):
+    frames = {n: _event_frame(n=600, at=300 + 40 * i) for i, n in enumerate(F.TOKENS)}
+    frames["WIF"] = _event_frame(n=310, at=300)  # un lot reste ouvert en fin de données
+    monkeypatch.setattr(F, "load", lambda *a, **k: frames)
+    F.main(["--out", str(tmp_path / "r.json"), "--trials", ""])
+    saved = json.loads((tmp_path / "r.json").read_text(encoding="utf-8"))
+    sens = saved["sensibilite_du_verdict"]
+    assert saved["version"] == "1.3" and set(sens) >= set(F.CONVENTIONS) | {"lots_ouverts_par_sortie"}
+    assert sens["lots_ouverts_par_sortie"]["X1_integrale"]["etude_par_jeton"] == 1
+    assert all(set(sens[c]) == set(F.EXITS) for c in F.CONVENTIONS)
+    assert saved["sorties"]["X1_integrale"]["lots_ouverts_fin_historique"] == 1
