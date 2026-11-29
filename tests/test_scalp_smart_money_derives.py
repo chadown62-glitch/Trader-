@@ -113,3 +113,28 @@ def test_main_writes_the_two_holm_tests_and_both_witnesses(monkeypatch, tmp_path
     assert {"avec_r2_rapide", "avec_r2_annuel", "cash_30_eur", "btc_conserve_30_eur"} <= set(saved)
     assert json.loads((tmp_path / "t.jsonl").read_text(encoding="utf-8"))["kind"] == "result"
     assert out["candidate_observation_prospective"] in (True, False) and saved["ordres"] > 0
+
+
+# -- version 1.1 : grille fine, bornes comprises (même défaut que celui relevé par GPT Work sur #218) --------------------
+def test_v1_1_the_fine_grid_sees_the_intraweek_drawdown_missed_on_mondays():
+    t = pd.to_datetime(["2024-09-02 00:00", "2024-09-04 00:00", "2024-09-08 12:00", "2024-09-09 00:00", "2024-09-16 00:00"])
+    witness = pd.Series([1.0, 0.6, 1.0, 1.0, 1.0], index=t)  # 30 → 18 le mercredi → 30 avant le lundi
+    h1 = pd.Series(1.0, index=pd.date_range("2024-09-02", "2024-09-16", freq="D"))
+    out = H.sleeves(h1, witness, "2024-09-02", "2024-09-16")
+    assert out["marquage_au_pas"]["temoin_seul_30_eur"]["drawdown_max"] == 0.0
+    assert out["temoin_seul_30_eur"]["drawdown_max"] == pytest.approx(0.40)
+    assert out["combine_30_eur"]["drawdown_max"] == pytest.approx(0.20) and out["comparaison"] == "déterminée"
+    assert out["fin"] == "2024-09-16 23:59:59.999000"
+
+
+def test_v1_1_a_missing_value_makes_the_comparison_undetermined_and_the_1_0_replay_is_unchanged(monkeypatch):
+    t = pd.date_range("2024-09-02", "2024-09-30", freq="D")
+    witness = pd.Series(np.linspace(1.0, 1.1, len(t)), index=t)
+    h1 = pd.Series(1.0, index=t)
+    bad = witness.copy()
+    bad.iloc[4] = np.nan
+    out = H.sleeves(h1, bad, "2024-09-02", "2024-09-30")
+    assert out["valeurs_manquantes"] == 1 and out["apport_marginal_favorable"] is None
+    monkeypatch.setattr(H, "VERSION", "1.0")
+    old = H.sleeves(h1, witness, "2024-09-02", "2024-09-30")
+    assert "marquage_au_pas" not in old and old["points"] == 5 and old["pas"] == "W-MON"

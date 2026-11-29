@@ -65,6 +65,10 @@ SIDE, STRESS = 0.00125, 0.0025
 CAPITAL, SLEEVE = 30.0, 15.0
 TARGET_WEEK, TARGET_DD, ALPHA, BOOT, SEED, BLOCK, MIN_SHIFT = 0.015, 0.10, 0.05, 5000, 20261129, 20, 30
 RAPIDE_WINDOW = ("2024-09-02", "2026-08-31")  # semaines du lundi, communes à R2 rapide (#137)
+# Version 1.1 (même défaut que celui relevé par GPT Work sur #218, préenregistrée) : les deux poches sont comparées sur la
+# grille commune la plus fine, bornes comprises (union des instants observés), et non plus aux seuls lundis ou jours ;
+# toute valeur non finie rend la comparaison indéterminée. Le marquage au pas de la 1.0 reste publié. Signal inchangé.
+VERSIONS, VERSION = ("1.0", "1.1"), "1.1"
 # Résultats publiés des témoins, contrôlés à chaque lancement.
 R2_RAPIDE_PUBLISHED = {"return_pct": 14.44206103382999, "max_drawdown_pct": 8.93675667063989, "trades": 437}
 R2_ANNUEL_PUBLISHED = {"return_pct": 358.5298576055033, "max_drawdown_pct": 21.27342537754584, "mean_week_pct": 0.481596124634228}
@@ -235,8 +239,45 @@ def at(eq: pd.Series, when: pd.Timestamp) -> float:
     return float(before.iloc[-1]) if len(before) else float(eq.iloc[0])
 
 
+def fine_sleeves(h1: pd.Series, witness: pd.Series, start: str, end: str) -> dict:
+    """Version 1.1 : les deux poches sur l'union des instants observés de leurs courbes dans [start, fin du jour end],
+    bornes comprises, à la dernière valeur connue ; drawdown sur toute la courbe et en fin de semaine (dimanche)."""
+    t0, t1 = pd.Timestamp(start), pd.Timestamp(end) + pd.Timedelta(days=1) - pd.Timedelta(milliseconds=1)
+    idx = h1.index.union(witness.index)
+    idx = idx[(idx >= t0) & (idx <= t1)].union(pd.DatetimeIndex([t0, t1]))
+    asof = lambda c: c[~c.index.duplicated(keep="last")].reindex(c.index.union(idx)).ffill().reindex(idx).fillna(float(c.iloc[0]))  # noqa: E731
+    missing = int((~np.isfinite(h1.loc[t0:t1].to_numpy(float))).sum() + (~np.isfinite(witness.loc[t0:t1].to_numpy(float))).sum())
+    a, b = asof(h1) / at(h1, t0), asof(witness) / at(witness, t0)
+    combo, alone = SLEEVE * a + SLEEVE * b, CAPITAL * b
+    week = lambda c: c.resample("W-SUN").last().dropna()  # noqa: E731
+    out = {"temoin_seul_30_eur": stats(alone, CAPITAL), "h1_seul_30_eur": stats(CAPITAL * a, CAPITAL), "combine_30_eur": stats(combo, CAPITAL),
+           "grille": "union des instants observés des deux courbes, bornes comprises", "points": int(len(idx)),
+           "debut": str(idx[0]), "fin": str(idx[-1]), "valeurs_manquantes": missing,
+           "drawdown_fin_de_semaine": {"temoin_seul_30_eur": stats(week(alone), CAPITAL)["drawdown_max"],
+                                       "combine_30_eur": stats(week(combo), CAPITAL)["drawdown_max"]}}
+    out["apport_marginal"] = {
+        "geometrique_points": (out["combine_30_eur"]["geometrique_hebdomadaire"] - out["temoin_seul_30_eur"]["geometrique_hebdomadaire"]) * 100,
+        "drawdown_points": (out["combine_30_eur"]["drawdown_max"] - out["temoin_seul_30_eur"]["drawdown_max"]) * 100}
+    out["comparaison"] = "indéterminée : valeurs manquantes" if missing else "déterminée"
+    out["apport_marginal_favorable"] = None if missing else bool(
+        out["apport_marginal"]["geometrique_points"] >= 0 and out["apport_marginal"]["drawdown_points"] <= 0)
+    return out
+
+
 def sleeves(h1: pd.Series, witness: pd.Series, start: str, end: str, step: str = "W-MON") -> dict:
-    """Deux poches de 15 € sans rééquilibrage, H1 et un témoin (courbes normalisées), marquées à chaque pas."""
+    """Deux poches de 15 € sans rééquilibrage, H1 et un témoin (courbes normalisées), marquées à chaque pas. Depuis la 1.1,
+    les statistiques principales viennent de la grille fine (``fine_sleeves``) ; le marquage au pas reste publié."""
+    if VERSION != "1.0":
+        out = fine_sleeves(h1, witness, start, end)
+        step_only = _sleeves_at_step(h1, witness, start, end, step)
+        out["correlation"], out["pas_de_la_correlation"] = step_only["correlation"], step
+        out["marquage_au_pas"] = {k: step_only[k] for k in ("temoin_seul_30_eur", "h1_seul_30_eur", "combine_30_eur", "pas", "points")}
+        return out
+    return _sleeves_at_step(h1, witness, start, end, step)
+
+
+def _sleeves_at_step(h1: pd.Series, witness: pd.Series, start: str, end: str, step: str = "W-MON") -> dict:
+    """Marquage au pas de la version 1.0 (lundis pour R2 rapide, jours pour R2 annuel)."""
     grid = pd.date_range(pd.Timestamp(start), pd.Timestamp(end), freq=step)
     a = pd.Series([at(h1, t) for t in grid], index=grid)
     b = pd.Series([at(witness, t) for t in grid], index=grid)
@@ -252,6 +293,7 @@ def sleeves(h1: pd.Series, witness: pd.Series, start: str, end: str, step: str =
         "drawdown_points": (out["combine_30_eur"]["drawdown_max"] - out["temoin_seul_30_eur"]["drawdown_max"]) * 100}
     out["apport_marginal_favorable"] = bool(out["apport_marginal"]["geometrique_points"] >= 0 and out["apport_marginal"]["drawdown_points"] <= 0)
     return out
+
 
 
 # -- évaluation ----------------------------------------------------------------------------------------------------------
@@ -300,6 +342,7 @@ def evaluate(metrics: pd.DataFrame, opens: pd.Series, closes: pd.Series, rapide_
 
 
 def main(argv=None):
+    global VERSION
     ap = argparse.ArgumentParser(description="H1 : meilleurs traders contre la foule (perpétuels BTCUSDT), simulation")
     ap.add_argument("--metrics-cache", default="data/scalp-cache", help="archives metrics des perpétuels (levier.archive)")
     ap.add_argument("--cache", default="data/scalp-cache", help="archives journalières (BTC au comptant, R2 annuel)")
@@ -307,7 +350,9 @@ def main(argv=None):
     ap.add_argument("--r2-annuel-series", default="", help="série R2 annuel déjà reproduite (.npz : returns, days), facultatif")
     ap.add_argument("--out", default="research/scalp-v1/smart-money-derives-v1.json")
     ap.add_argument("--trials", default="research/scalp-v1/trials.jsonl")
+    ap.add_argument("--version", choices=VERSIONS, default=VERSION)
     args = ap.parse_args(argv)
+    VERSION = args.version  # lu par sleeves ; la 1.0 rejoue la publication de babeb18
     t0 = time.time()
     with httpx.Client(timeout=120, follow_redirects=True, headers={"User-Agent": "sentinelle-simulation"}) as client:
         metrics, metrics_sha = load_metrics(args.metrics_cache, client)
@@ -321,22 +366,31 @@ def main(argv=None):
             annuel, annuel_check = r2_annuel(args.cache, client)
     res = evaluate(metrics, bars["o"], bars["c"], rapide_eq, annuel)
     out = {"schema": "scalp-smart-money-derives-v1", "status": "H1 préenregistrée ; spécification unique ; simulation exclusive ; aucune promotion",
+           "version": VERSION,
            "donnees": {"metrics_sha256": metrics_sha, "premier_jour": FIRST_DAY, "derniere_decision": DECISION_TO, "sortie": EXIT_DAY,
                        "btc_sha256": hashlib.sha256(bars.loc[:day_number(EXIT_DAY)].to_csv(float_format="%.17g", lineterminator="\n").encode()).hexdigest()},
            "temoins": {"r2_rapide": rapide_check, "r2_annuel": annuel_check}, **res, "seconds": round(time.time() - t0)}
+    previous = json.loads(Path(args.out).read_text(encoding="utf-8")) if Path(args.out).exists() else None
+    archives = dict(previous.get("archives", {})) if previous else {}
+    if previous and previous.get("version", "1.0") != VERSION:  # l'autre version, conservée en entier
+        archives[previous.get("version", "1.0")] = {k: v for k, v in previous.items() if k != "archives"}
+    if archives:
+        out["archives"] = archives
     Path(args.out).write_text(json.dumps(out, ensure_ascii=False, default=float) + "\n", encoding="utf-8")
+    keys = ("temoin_seul_30_eur", "combine_30_eur", "correlation", "apport_marginal", "comparaison", "drawdown_fin_de_semaine", "marquage_au_pas")
     summary = {k: res[k] for k in ("jours_signales", "ordres", "t1_ecart_quotidien", "t1_intervalle_95", "avantage_etabli",
                                    "candidate_observation_prospective")}
     summary |= {"h1": {k: res["h1_30_eur"][k] for k in ("geometrique_hebdomadaire", "drawdown_max", "capital_final_eur")},
                 "h1_couts_doubles": res["h1_30_eur_couts_doubles"]["geometrique_hebdomadaire"],
                 "btc_conserve": res["btc_conserve_30_eur"]["geometrique_hebdomadaire"],
                 "tests": {t["test"]: {"k": t["decalages_au_moins_aussi_extremes"], "K": t["decalages"], "p": t["p_unilaterale"], "p_holm": t["p_holm"]} for t in res["tests"]},
-                "avec_r2_rapide": {k: res["avec_r2_rapide"][k] for k in ("temoin_seul_30_eur", "combine_30_eur", "correlation", "apport_marginal")},
-                "avec_r2_annuel": {k: res["avec_r2_annuel"][k] for k in ("temoin_seul_30_eur", "combine_30_eur", "correlation", "apport_marginal")}}
+                "avec_r2_rapide": {k: res["avec_r2_rapide"][k] for k in keys if k in res["avec_r2_rapide"]},
+                "avec_r2_annuel": {k: res["avec_r2_annuel"][k] for k in keys if k in res["avec_r2_annuel"]}}
     print(json.dumps(summary, ensure_ascii=False, default=float))
     if args.trials:
         with open(args.trials, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "engine": "smart-money-derives-v1", "kind": "result",
+            engine = "smart-money-derives-v1" if VERSION == "1.0" else f"smart-money-derives-v{VERSION}"
+            fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "engine": engine, "kind": "result",
                                  **summary}, ensure_ascii=False, default=float) + "\n")
     return out
 
