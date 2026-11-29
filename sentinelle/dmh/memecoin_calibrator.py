@@ -59,6 +59,7 @@ import heapq
 import itertools
 import math
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -114,6 +115,10 @@ EXECUTIONS = ("causal", "immediate")  # see the module docstring; "causal" is th
 # recorded): as memecoin_simulator._sell, every sale is valued on the quantity actually sold (its own impact, the full
 # network fee of the swap) and exits are judged on the remaining lot (its liquidation value over its remaining basis).
 SALE_ACCOUNTINGS = ("position", "slice")
+# Valeur d'un lot du portefeuille de session : « reference » (toutes les versions enregistrées) rejoue chaque lot à la
+# mise de référence REFERENCE_SIZE puis le met à l'échelle de la mise engagée ; « executed » le rejoue, dès son
+# ouverture, à la mise réellement engagée (frais réseau fixes, impact et reliquats à cette taille ; décision causale).
+STAKE_ACCOUNTINGS = ("reference", "executed")
 NO_ENTRY = 5  # reason code of a path whose entry could not be filled (no finite observation after the signal)
 # Overlapping portfolio (see ``portfolio``): the paper session holds at most MAX_OPEN_LOTS lots at once (fleet limit) and
 # its learner only sees closed trades. One signal every ARRIVAL_GAP_MIN minutes, fixed before any result: the cadence at
@@ -768,11 +773,19 @@ def session_stake(*, equity, known, cash, strategy_used, exposed, fraction, weig
 
 def _portfolio_session(paths, returns, *, multiplier, close_steps, arrival_gap, lots: LotPaths, exploration: str = "session",
                        stop_liquidation: bool = False, profile: str = ms.DEFAULT_PROFILE, m58_admission: bool = False,
-                       breaker: bool = False, drawdown_scaling: bool = False, wave_breaker: bool = False) -> dict:
+                       breaker: bool = False, drawdown_scaling: bool = False, wave_breaker: bool = False,
+                       resize=None) -> dict:
     """Overlapping portfolio sized like the paper session (see ``session_stake``): open lots are valued at their
     liquidation value, partial proceeds are cash when sold, the adaptive multiplier learns from closed lots and from open
-    lots that are mature or partially sold, no entry beyond the fleet's session-loss stop or with 12 open lots."""
+    lots that are mature or partially sold, no entry beyond the fleet's session-loss stop or with 12 open lots.
+    ``resize(i, stake)`` (stake accounting « executed ») replays lot ``i`` at the stake actually committed when it opens and
+    returns ``(return, closing step, (realized, remaining, stage, ratio) rows)``; the lots of the batch are copied first, so
+    that the reference replay shared by other portfolio runs is never altered."""
     cash_base, peak, worst, max_dd, refused = INITIAL, INITIAL, INITIAL, 0.0, 0
+    resized = 0  # lots replayed at the executed stake (stake accounting « executed »)
+    if resize is not None:
+        lots = LotPaths(lots.realized.copy(), lots.remaining.copy(), lots.stage.copy(), lots.ratio.copy())
+        close_steps = np.array(close_steps, float)
     completed, pnl, heap, open_ = [], [], [], {}  # open_: path index -> (arrival, stake, strategy)
     returns = np.array(returns, float)  # a liquidated lot gets a new return (variant of iteration 13, report only)
     close_at = {}  # path index -> closing time of the lot in the heap
@@ -893,6 +906,14 @@ def _portfolio_session(paths, returns, *, multiplier, close_steps, arrival_gap, 
         if size <= 0:
             skipped += 1
             continue
+        if resize is not None:  # the lot is valued at the stake actually committed, known at its opening
+            r_i, steps_i, rows = resize(i, size)
+            if not math.isfinite(r_i):
+                skipped += 1
+                continue
+            returns[i], close_steps[i] = r_i, steps_i
+            lots.realized[i], lots.remaining[i], lots.stage[i], lots.ratio[i] = rows
+            resized += 1
         cash_base -= size
         open_[i] = (now, size, name)
         opened.append(i)
@@ -910,6 +931,7 @@ def _portfolio_session(paths, returns, *, multiplier, close_steps, arrival_gap, 
             "profit_factor": float(wins / losses) if losses > 0 else None, "win_rate": float(np.mean(pnl > 0)) if len(pnl) else None,
             "max_drawdown": max_dd, "worst_equity_ratio": worst / INITIAL, "trades": len(pnl), "by_strategy": by,
             "refused_open_lots": refused, "skipped_stakes": skipped, "abstentions": refused + skipped,
+            **({"lots_at_executed_stake": resized} if resize is not None else {}),
             "max_loss_streak": longest, "opened": tuple(opened), "by_regime": by_regime}
 
 
@@ -953,6 +975,7 @@ class MemecoinCalibrator:
     m58_admission: bool = False  # session sizing only: apply the M58 pool filters to synthetic signals (iteration 16, report)
     breaker: bool = False  # session sizing only: loss-streak circuit breaker (iteration 18, report)
     sale_accounting: str = "position"  # "position" reproduces every recorded version; "slice": the corrected contract (#214)
+    stake_accounting: str = "reference"  # session sizing only: "reference" (every recorded version) or "executed"
 
     def __post_init__(self):
         self.grid = self.grid or GRID
@@ -966,6 +989,10 @@ class MemecoinCalibrator:
         if self.profile not in ms.PROFILES:
             raise ValueError(f"profil inconnu : {self.profile}")
         _check_sale_accounting(self.sale_accounting, self.execution)
+        if self.stake_accounting not in STAKE_ACCOUNTINGS:
+            raise ValueError(f"valorisation des mises inconnue : {self.stake_accounting}")
+        if self.stake_accounting == "executed" and not self._session_sizing:
+            raise ValueError("la mise exécutée n'existe que dans le portefeuille de session")
 
     @property
     def _session_sizing(self):
@@ -976,17 +1003,31 @@ class MemecoinCalibrator:
         if self._session_sizing:
             r, _, steps, lots = lot_paths(paths, policy, legacy=legacy, entry_drift=self.entry_drift, costs=self.costs,
                                           sale_accounting=self.sale_accounting)
+            if self.stake_accounting == "executed":
+                return r, steps, lots, self._resizer(paths, policy, legacy)
             return r, steps, lots
         out = replay(paths, policy, legacy=legacy, execution=self.execution, entry_drift=self.entry_drift,
                      with_steps=self.arrival_gap is not None, costs=self.costs, sale_accounting=self.sale_accounting)
         return out[0], (out[2] if self.arrival_gap is not None else None), None
 
+    def _resizer(self, paths, policy, legacy):
+        """``resize(i, stake)`` of the session portfolio: lot ``i`` replayed alone at the stake actually committed."""
+        fields = ("strategy", "regime", "price", "liquidity", "network", "confidence")
+
+        def resize(i, stake):
+            one = Paths(*(getattr(paths, f)[i:i + 1] for f in fields))
+            r, _, steps, rows = lot_paths(one, policy, size=float(stake), legacy=legacy, entry_drift=self.entry_drift,
+                                          costs=self.costs, sale_accounting=self.sale_accounting)
+            return float(r[0]), float(steps[0]), (rows.realized[0], rows.remaining[0], rows.stage[0], rows.ratio[0])
+        return resize
+
     def _portfolio(self, paths, replayed, multiplier, legacy=False):
-        r, steps, lots = replayed
+        r, steps, lots, *rest = replayed
+        resize = rest[0] if rest else None
         if self._session_sizing and not legacy:  # the legacy baseline keeps its own sizing
             return _portfolio_session(paths, r, multiplier=multiplier, close_steps=steps, arrival_gap=self.arrival_gap, lots=lots,
                                       exploration=self.exploration, stop_liquidation=self.stop_liquidation, profile=self.profile,
-                                      m58_admission=self.m58_admission, breaker=self.breaker)
+                                      m58_admission=self.m58_admission, breaker=self.breaker, resize=resize)
         return portfolio(paths, r, multiplier=multiplier, legacy=legacy, close_steps=steps, arrival_gap=self.arrival_gap)
 
     def _generate(self, seed, mixes=MIXES):
@@ -1025,7 +1066,7 @@ class MemecoinCalibrator:
                 "arrival_gap": self.arrival_gap, "costs": asdict(self.costs),
                 "sizing": self.sizing if self.arrival_gap is not None else "learner",
                 "exploration": self.exploration if self._session_sizing else None,
-                "version": ("unrecorded-waves" if self.cluster_block else "unrecorded-costs" if self.costs != NOMINAL
+                "version": ("unrecorded-executed-stakes" if self.stake_accounting == "executed" else "unrecorded-waves" if self.cluster_block else "unrecorded-costs" if self.costs != NOMINAL
                             else "variant-stop-liquidation" if self._session_sizing and self.stop_liquidation
                             else f"unrecorded-profile-{self.profile}" if self._session_sizing and self.profile != ms.DEFAULT_PROFILE
                             else "variant-breaker" if self._session_sizing and self.breaker
@@ -2002,15 +2043,65 @@ def verify(quick: bool = False) -> list:
     return rows
 
 
+# -- suite de #214 : frais fixes, impact et reliquats à la mise réellement engagée ---------------------------------------
+EXECUTED_KEYS = ("final_equity", "compound_return", "max_drawdown", "worst_equity_ratio", "trades", "profit_factor")
+
+
+def _selection(result: dict) -> dict:
+    sel = result["selected"]
+    return {"version": result["version"], "politique": sel["policy"], "multiplicateur": sel["kelly_multiplier"],
+            "survit": sel["survives"], "rendement_compose_median": sel["calibration"]["compound_return"]["median"],
+            "drawdown_max": sel["calibration"]["max_drawdown"]["max"],
+            "pire_capital_stress": sel["rug_stress"]["worst_equity_ratio"]["min"]}
+
+
+def executed_stakes_report(seeds=CALIBRATION_SEEDS, calibration: bool = True) -> dict:
+    """Mesure préenregistrée : portefeuille de session sous le contrat « slice » (#214), chaque lot valorisé à la mise de
+    référence (REFERENCE_SIZE, toutes les versions enregistrées) ou à la mise réellement engagée à son ouverture.
+    Chemins synthétiques : aucune preuve de rentabilité réelle."""
+    ref = MemecoinCalibrator(sale_accounting="slice")
+    exe = MemecoinCalibrator(sale_accounting="slice", stake_accounting="executed")
+    out = {"contrat": "slice", "politique": "CALIBRATED", "multiplicateur": 1.0, "mise_de_reference_usd": REFERENCE_SIZE, "graines": {}}
+    for seed in seeds:
+        paths = ref._generate(seed)
+        a = ref._portfolio(paths, ref._replayed(paths, ms.CALIBRATED), 1.0)
+        b = exe._portfolio(paths, exe._replayed(paths, ms.CALIBRATED), 1.0)
+        out["graines"][str(seed)] = {"reference": {k: a[k] for k in EXECUTED_KEYS},
+                                     "executee": {k: b[k] for k in EXECUTED_KEYS} | {"lots_a_la_mise_executee": b["lots_at_executed_stake"]}}
+    if calibration:
+        out["calibration"] = {name: _selection(cal.calibrate()) for name, cal in (("reference", ref), ("executee", exe))}
+        out["selection_modifiee"] = out["calibration"]["reference"]["politique"] != out["calibration"]["executee"]["politique"] or \
+            out["calibration"]["reference"]["multiplicateur"] != out["calibration"]["executee"]["multiplicateur"]
+    return out
+
+
 def main(argv=None) -> int:
     import argparse
+    import json
+    import time
 
     parser = argparse.ArgumentParser(prog="python -m sentinelle.dmh.memecoin_calibrator",
                                      description="Calibrateur memecoin (simulation, données synthétiques uniquement).")
     sub = parser.add_subparsers(dest="command", required=True)
     v = sub.add_parser("verify", help="recalcule les résultats enregistrés et les compare aux valeurs consignées")
     v.add_argument("--quick", action="store_true", help="sans les calibrations complètes ni le banc (moins d'une minute)")
+    e = sub.add_parser("mises-executees", help="lots valorisés à la mise réellement engagée contre la mise de référence (#214)")
+    e.add_argument("--out", default="research/scalp-v1/calibrateur-mises-executees-v1.json")
+    e.add_argument("--trials", default="research/scalp-v1/trials.jsonl")
+    e.add_argument("--sans-calibration", action="store_true", help="portefeuilles des trois graines seulement (environ 1 minute)")
     args = parser.parse_args(argv)
+    if args.command == "mises-executees":
+        t0 = time.time()
+        report = executed_stakes_report(calibration=not args.sans_calibration) | {"seconds": round(time.time() - t0)}
+        report = {"schema": "calibrateur-mises-executees-v1", "status": "chemins synthétiques ; simulation exclusive ; défaut « reference » inchangé", **report}
+        Path(args.out).write_text(json.dumps(report, ensure_ascii=False, default=float) + "\n", encoding="utf-8")
+        print(json.dumps({k: v for k, v in report.items() if k in ("graines", "calibration", "selection_modifiee")}, ensure_ascii=False, default=float))
+        if args.trials:
+            with open(args.trials, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "engine": "calibrateur-mises-executees-v1",
+                                     "kind": "result", "graines": report["graines"], "calibration": report.get("calibration"),
+                                     "selection_modifiee": report.get("selection_modifiee")}, ensure_ascii=False, default=float) + "\n")
+        return 0
     rows = verify(quick=args.quick)
     for label, ok, got, recorded in rows:
         print(f"{'OK   ' if ok else 'ÉCART'} {label} : recalculé {got} ; enregistré {recorded}")
