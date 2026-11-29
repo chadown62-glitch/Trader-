@@ -85,7 +85,9 @@ def test_the_combination_adds_two_sleeves_without_rebalancing():
 def test_the_r2_check_compares_with_the_published_statistics():
     assert A.r2_check(dict(A.R2_PUBLISHED))["identique"]
     off = dict(A.R2_PUBLISHED, max_drawdown_pct=A.R2_PUBLISHED["max_drawdown_pct"] + 0.1)
-    assert not A.r2_check(off)["identique"]
+    assert not A.r2_check(off)["identique"] and not A.r2_check(off)["concordant_a_0_001_point"]
+    near = dict(A.R2_PUBLISHED, return_pct=A.R2_PUBLISHED["return_pct"] + 1e-5)
+    assert not A.r2_check(near)["identique"] and A.r2_check(near)["concordant_a_0_001_point"]
 
 
 def test_main_writes_the_two_holm_tests_and_the_combination(monkeypatch, tmp_path):

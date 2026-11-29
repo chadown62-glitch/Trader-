@@ -179,7 +179,8 @@ def r2_series(cache, client) -> tuple[pd.Series, dict]:
 def r2_check(stats: dict) -> dict:
     gaps = {k: float(stats[k] - v) for k, v in R2_PUBLISHED.items()}
     return {"publie": R2_PUBLISHED, "reproduit": {k: float(stats[k]) for k in R2_PUBLISHED}, "ecarts": gaps,
-            "identique": all(abs(g) < 1e-9 for g in gaps.values())}
+            "identique": all(abs(g) < 1e-9 for g in gaps.values()),
+            "concordant_a_0_001_point": all(abs(g) < 1e-3 for g in gaps.values())}
 
 
 def daily(eq_hourly: pd.Series) -> pd.Series:
