@@ -149,3 +149,74 @@ def test_the_profile_of_a_session_that_traded_never_changes(db):
 @pytest.mark.parametrize(("base", "head", "expected"), frozen.FROZEN)
 def test_frozen_manifests(base, head, expected):
     frozen.test_frozen_scientific_files(base, head, expected)
+
+
+def test_peak_refuses_safe_drawdown_and_ignores_unproven_legacy_marks():
+    state = dict(profile="SAFE", initial=30., cash=40., positions={}, curve=[{"equity": 500.}])
+    sim.record_peak(state, {}, lambda: NOW)
+    assert state["peak_equity_usd"] == 40.
+    asset, point = {"round_trip_loss": 0.01}, {"liquidity_usd": 100_000}
+    for cash in (35., 36.):
+        state["cash"] = cash
+        assert "sommet" in sim.profile_refusal(state, asset, point)
+    state["cash"] = 36.01
+    assert sim.profile_refusal(state, asset, point) is None
+
+
+@pytest.mark.parametrize("invalid", ["old", "future", "unknown", "bad_price"])
+def test_high_quote_cannot_poison_persistent_peak_or_prevent_stop(tmp_path, monkeypatch, invalid):
+    from tests.test_memecoin_engine import entered
+
+    from sentinelle.storage.db import Database
+
+    path = tmp_path / "session.sqlite"
+    db = Database(path)
+    _, _, step, _ = entered(db)
+    high = step(60, priceUsd="30")["peak_equity_usd"]
+    assert high > 30.
+    quote = sim.quote
+
+    def bad_quote(client, asset, now):
+        point = quote(client, asset, now)
+        if invalid == "bad_price":
+            return point  # quote() rejects the non-finite input price itself
+        point["received_ms"] = {"old": (now - sim.MAX_QUOTE_AGE_S - 1) * 1000,
+                                "future": (now + 1) * 1000, "unknown": None}[invalid]
+        return point
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sim, "quote", bad_quote)
+        state = step(60, priceUsd="NaN" if invalid == "bad_price" else "900")
+    assert state["equity"] is None and state["peak_equity_usd"] == high
+    stored = sim.load(db)[0]
+    assert stored["peak_equity_usd"] == high
+    stored["profile"] = "SAFE"
+    db.set_meta(sim.KEY, json.dumps(stored))
+    at_stop = step(60, priceUsd="0.50")
+    assert at_stop["equity"] <= .9 * high
+    state = step(60, priceUsd="0.49")
+    assert any(f["side"] == "sell" and f["detail"] == "stop_loss" for f in state["activity"])
+    assert state["peak_equity_usd"] == high
+    db.close()
+    reopened = Database(path)
+    try:
+        restored, _ = sim.load(reopened)
+        assert restored["peak_equity_usd"] == high and not restored["positions"]
+    finally:
+        reopened.close()
+
+
+def test_receiving_an_old_pool_snapshot_again_cannot_establish_a_new_peak(db):
+    from tests.test_memecoin_engine import entered
+
+    feed, clock, step, _ = entered(db)
+    state = sim.load(db)[0]
+    peak = state["peak_equity_usd"]
+    # The previous cycle saw this pool rise but had no usable aggregate valuation.
+    feed.pair["priceUsd"] = "3"
+    state["assets"][MINT]["last"].update(price=3., pool_sha256=sim.pool_fingerprint(feed.pair))
+    db.set_meta(sim.KEY, json.dumps(state))
+    replayed = step(180)
+    assert replayed["equity"] > peak and replayed["peak_equity_usd"] == peak
+    changed = step(60, priceUsd="3.02")
+    assert changed["peak_equity_usd"] > peak
