@@ -71,3 +71,22 @@ def test_the_regime_split_compounds_back_to_the_whole_window():
     total = np.prod([1 + p["rendement_v5"] for p in parts.values()]) - 1
     assert total == pytest.approx(rep["rendement"], rel=1e-9, abs=1e-12)
     assert rep["controle_contribution"]["somme_eur"] == pytest.approx(rep["controle_contribution"]["gain_eur"], abs=1e-9)
+
+
+def test_v1_1_market_weights_only_read_the_close_before_the_month():
+    """Réserve de GPT Work sur 56f116e : seule la dernière clôture du mois change ; les poids initiaux ne bougent pas."""
+    idx = np.arange(F.day_number("2024-01-31"), F.day_number("2024-03-01"))
+    c = pd.DataFrame({s: np.nan for s in F.SYMBOLS}, index=idx)
+    c["BTCUSDT"], c["ETHUSDT"] = 100.0, np.linspace(100, 160, len(idx))
+    cut = c.copy()
+    cut.loc[F.day_number("2024-02-29"), "ETHUSDT"] = np.nan  # seule la dernière clôture de février manque
+    new, new_cut = (F.market_equal_weight(x, "2024-02-01", "2024-02-29") for x in (c, cut))
+    assert new.iloc[:-1].tolist() == pytest.approx(new_cut.iloc[:-1].tolist())  # poids et marques inchangés avant le trou
+    stats = {}
+    last = F.market_equal_weight(cut, "2024-02-01", "2024-02-29", stats=stats).iloc[-1]
+    assert stats["marques_reportees"] == 1 and last == pytest.approx(new_cut.iloc[-2])  # marque reportée, jamais retirée
+    old, old_cut = (F.market_equal_weight(x, "2024-02-01", "2024-02-29", version="1.0") for x in (c, cut))
+    assert old.iloc[0] != pytest.approx(old_cut.iloc[0])  # 1.0 : ETH disparaissait du panier dès le 1er février
+    assert old.tolist() == pytest.approx(new.tolist())  # sans trou, les deux versions coïncident
+    with pytest.raises(ValueError):
+        F.market_equal_weight(c, "2024-02-01", "2024-02-29", version="9.9")

@@ -50,6 +50,11 @@ LAST_DAY = "2026-11-22"
 CAPITAL = 30.0
 REGIME_DAYS = 200
 DAY_MS = core.DAY_MS
+# Témoin de marché : la 1.0 choisissait les constituants du mois avec toutes les clôtures du mois (lecture ex post,
+# réserve de GPT Work sur 56f116e) ; la 1.1 les fixe avec la seule clôture de la veille du mois et reporte une marque
+# manquante à la dernière clôture connue. La 1.0 reste rejouable (--market-version 1.0) et ses résultats sont archivés.
+MARKET_VERSIONS = {"1.0": "constituants_sur_le_mois_entier", "1.1": "constituants_fixes_au_debut_du_mois"}
+MARKET_VERSION = "1.1"
 
 
 def day_number(text: str) -> int:
@@ -88,9 +93,14 @@ def holdings_series(res: dict) -> pd.Series:
     return pd.Series({t // DAY_MS - 1: len(h) > 0 for t, h in res["holdings"]}).sort_index()
 
 
-def market_equal_weight(closes: pd.DataFrame, start: str, end: str, capital: float = CAPITAL) -> pd.Series:
-    """Marché équipondéré : au début de chaque mois, parts égales des cryptos qui ont une clôture la veille et tout au
-    long du mois ; clôture à clôture, sans frais (référence descriptive, comme l'achat-conservation publié)."""
+def market_equal_weight(closes: pd.DataFrame, start: str, end: str, capital: float = CAPITAL,
+                        version: str = MARKET_VERSION, stats: dict | None = None) -> pd.Series:
+    """Marché équipondéré, clôture à clôture, sans frais (référence descriptive, comme l'achat-conservation publié).
+    Version 1.1 : au début de chaque mois, parts égales des cryptos qui ont une clôture la veille, et seulement elles ;
+    une clôture manquante pendant le mois est reportée à la dernière clôture connue (comptée dans « stats »).
+    Version 1.0 : il fallait en plus une clôture chaque jour du mois, ce qui lisait l'avenir du mois."""
+    if version not in MARKET_VERSIONS:
+        raise ValueError(f"version du témoin inconnue : {version}")
     days = closes.loc[day_number(start):day_number(end)]
     months = pd.Series([day_label(d)[:7] for d in days.index], index=days.index)
     value, out = capital, {}
@@ -98,12 +108,20 @@ def market_equal_weight(closes: pd.DataFrame, start: str, end: str, capital: flo
         idx = sorted(idx)
         base = closes.loc[idx[0] - 1] if idx[0] - 1 in closes.index else closes.loc[idx[0]]
         block = closes.loc[idx]
-        live = [s for s in closes.columns if np.isfinite(base[s]) and block[s].notna().all()]
+        if version == "1.0":
+            live = [s for s in closes.columns if np.isfinite(base[s]) and block[s].notna().all()]
+        else:
+            live = [s for s in closes.columns if np.isfinite(base[s])]
         if not live:
             for d in idx:
                 out[d] = value
             continue
-        rel = block[live].div(base[live]).mean(axis=1)
+        marks = block[live]
+        if version != "1.0":
+            if stats is not None:
+                stats["marques_reportees"] = stats.get("marques_reportees", 0) + int(marks.isna().sum().sum())
+            marks = pd.concat([base[live].to_frame().T, marks]).ffill().iloc[1:]
+        rel = marks.div(base[live]).mean(axis=1)
         for d in idx:
             out[d] = value * rel[d]
         value = out[idx[-1]]
@@ -179,17 +197,19 @@ def by_regime(equity: pd.Series, market: pd.Series, invested: pd.Series, labels:
     return out
 
 
-def window_report(opens, closes, start: str, end: str, labels: pd.Series) -> dict:
+def window_report(opens, closes, start: str, end: str, labels: pd.Series, market_version: str = MARKET_VERSION) -> dict:
     res = run_v5(opens, closes, start, end)
     eq = equity_series(res)
-    mkt = market_equal_weight(closes, start, end)
+    mstats = {"marques_reportees": 0}
+    mkt = market_equal_weight(closes, start, end, version=market_version, stats=mstats)
     mv, mm = monthly_returns(eq), monthly_returns(mkt)
     inv = holdings_series(res)
     pnl = attribution(res, opens, closes)
     total_gain = res["final_equity"] - CAPITAL
     return {"debut": start, "fin": end, "capital_final_eur": res["final_equity"], "rendement": res["final_equity"] / CAPITAL - 1,
             "drawdown_max": max_drawdown(eq), "ordres": len(res["trades"]), "part_des_jours_investis": float(inv.mean()),
-            "marche_equipondere": {"rendement": float(mkt.iloc[-1] / CAPITAL - 1), "drawdown_max": max_drawdown(mkt)},
+            "marche_equipondere": {"rendement": float(mkt.iloc[-1] / CAPITAL - 1), "drawdown_max": max_drawdown(mkt),
+                                   "version": market_version, **({} if market_version == "1.0" else mstats)},
             "mois": int(len(mv)), "mois_positifs": int((mv > 0).sum()), "mois_battant_le_marche": int((mv > mm.reindex(mv.index)).sum()),
             "concentration": concentration(mv), "contribution_par_crypto_eur": pnl,
             "controle_contribution": {"somme_eur": float(sum(pnl.values())), "gain_eur": float(total_gain)},
@@ -202,14 +222,21 @@ def main(argv=None):
     ap.add_argument("--cache", default="data/scalp-cache")
     ap.add_argument("--out", default="research/scalp-v1/facteurs-v5.json")
     ap.add_argument("--trials", default="research/scalp-v1/trials.jsonl")
+    ap.add_argument("--market-version", choices=sorted(MARKET_VERSIONS), default=MARKET_VERSION)
     args = ap.parse_args(argv)
     t0 = time.time()
     (opens, closes, _lows), prints = load_tables(args.cache)
     labels = regime(closes)
-    windows = {name: window_report(opens, closes, a, b, labels) for name, (a, b) in WINDOWS.items()}
-    out = {"schema": "scalp-facteurs-v5-v1", "status": "étude descriptive préenregistrée ; V5 inchangée (core.CoreRules) ; simulation exclusive ; aucune règle modifiée",
+    windows = {name: window_report(opens, closes, a, b, labels, args.market_version) for name, (a, b) in WINDOWS.items()}
+    out = {"schema": "scalp-facteurs-v5-v1", "version_marche": args.market_version, "status": "étude descriptive préenregistrée ; V5 inchangée (core.CoreRules) ; simulation exclusive ; aucune règle modifiée",
            "regles_v5": core.CoreRules().__dict__, "capital_eur": CAPITAL, "regime": f"BTC au-dessus de sa moyenne de {REGIME_DAYS} jours, connu la veille",
            "series": prints, "fenetres": windows, "seconds": round(time.time() - t0)}
+    previous = json.loads(Path(args.out).read_text(encoding="utf-8")) if Path(args.out).exists() else None
+    archives = dict(previous.get("archives", {})) if previous else {}
+    if previous and previous.get("version_marche", "1.0") != args.market_version:  # l'autre version, conservée en entier
+        archives[previous.get("version_marche", "1.0")] = {k: v for k, v in previous.items() if k != "archives"}
+    if archives:
+        out["archives"] = archives
     Path(args.out).write_text(json.dumps(out, ensure_ascii=False, default=float) + "\n", encoding="utf-8")
     summary = {n: {k: w[k] for k in ("rendement", "drawdown_max", "mois", "mois_positifs", "mois_battant_le_marche")}
                | {"marche": w["marche_equipondere"]["rendement"], "sans_meilleur_mois": w["concentration"]["rendement_sans_le_meilleur_mois"]}
@@ -217,7 +244,8 @@ def main(argv=None):
     print(json.dumps(summary, ensure_ascii=False))
     if args.trials:
         with open(args.trials, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "engine": "facteurs-v5-v1", "kind": "result",
+            engine = "facteurs-v5-v1" if args.market_version == "1.0" else f"facteurs-v5-v{args.market_version}"
+            fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "engine": engine, "kind": "result",
                                  "fenetres": summary}, ensure_ascii=False, default=float) + "\n")
     return out
 
