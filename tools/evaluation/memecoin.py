@@ -84,6 +84,7 @@ def audit(market, trace, fingerprint):
         ever_unsellable.update(opening[k] for k in blocked)
         return value, blocked
 
+    consumed_receipts = set()
     for i, (frame, step) in enumerate(zip(frames, steps)):
         now = instant(frame["time"])
         if (i and now <= previous) or now != instant(step["time"]):
@@ -112,6 +113,11 @@ def audit(market, trace, fingerprint):
                     or positive(order["quantity"]) != positive(quote["quantity"])):
                 raise EvidenceGap("Devis incompatible avec la décision ou la quantité")
             units = positive(quote["quantity"])
+            # Local quote IDs can recur for distinct receipts across observations.
+            receipt_key = (quote["ref"], instant(quote["received_at"]), mint, side, units)
+            if receipt_key in consumed_receipts:
+                raise ValueError("Reçu de devis déjà exécuté")
+            consumed_receipts.add(receipt_key)
             mid = positive(quote["mid_value_eur"])
             fees = {k: number(quote["costs_eur"][k]) * scale for k in COSTS}
             charge = sum(fees.values())

@@ -91,3 +91,22 @@ def test_reserve_includes_buy_costs_and_is_declared_before_the_replay():
         m.audit(market, trace, "fixture")
     del market["settings"]["reserve_fraction"]
     assert m.compare(market, "fixture", [trace])["runs"]["1"]["portfolio"]["status"] == "indeterminate"
+
+
+@pytest.mark.parametrize("second_id", ["q", "alias"])
+def test_consumed_receipt_cannot_fund_two_strategies_across_frames(second_id):
+    from copy import deepcopy
+
+    market, trace = fixture()
+    first = market["frames"][1]
+    second = deepcopy(first)
+    second["time"] = "2026-11-02T12:00:30Z"
+    marks = first["post_marks"]["q"]
+    second["marks"] = deepcopy(marks)
+    second["post_marks"] = {second_id: {**marks, "sniper/M": marks["momentum/M"]}}
+    second["executions"] = {second_id: first["executions"]["q"]}
+    order = dict(trace["steps"][1]["orders"][0], strategy="sniper", quote_id=second_id)
+    market["frames"][2:] = [second]
+    trace["steps"][2:] = [dict(time=second["time"], orders=[order])]
+    with pytest.raises(ValueError, match="Reçu de devis déjà exécuté"):
+        m.audit(market, trace, "fixture")
