@@ -708,3 +708,38 @@ Cette section formalise le cadrage demandé par le propriétaire le 26 novembre 
   - Aucun nouveau service permanent ; C100 arrêté, non démarré.
   - Aucune nouvelle source sans validation.
   - #54 et #55 strictement gelées.
+
+## Extension du Sprint 5 — hypothèses expérimentales memecoins et budget de portefeuille (décision du propriétaire du 28 novembre 2026)
+
+Le propriétaire fixe les hypothèses de recherche ci-dessous. Ce ne sont **ni des performances acquises, ni une autorisation de collecte prospective**. Simulation exclusive ; aucune promotion automatique ; C100 non démarré ; #54 et #55 gelées.
+
+- **Phase 1 — memecoins seuls.**
+  - Capital fictif de départ : 30 €.
+  - Palier de passage à la phase 2 : 500 € fictifs.
+  - Réserve de liquidités : maintenue **dès les 30 € initiaux**. Les positions sont dimensionnées sur le capital restant après réserve.
+  - Cible de recherche : +6 % net par semaine, mesurée sur la part investie (assiette avant réserve). À ce rythme composé, 30 € atteignent 500 € après 48,28 semaines théoriques, soit un franchissement à la 49e semaine entière ; cela représente environ ×20,6 sur 52 semaines.
+  - Faisabilité à 30 €.
+    - La vague 1 multi-actifs (#205) montre seulement qu'un capital de 30 € ne peut pas être réparti en huit poches. Elle ne démontre pas la faisabilité d'un ou deux lots sur Solana.
+    - Une ou deux positions à la fois restent donc une **hypothèse**.
+    - **Aucune entrée** n'est prise si, après la réserve, les frais aller-retour (réseau compris), la liquidité, les minima d'ordre et le budget de risque, aucun lot entier admissible ne passe.
+- **Phase 2 — portefeuille mixte.**
+  - Budget : 30 % memecoins, 70 % multi-actifs.
+  - Cibles de recherche : +3 à +4 % net par semaine sur la poche memecoin ; +1,3 à +1,5 % sur le reste.
+  - Pour la part entièrement investie (assiette avant réserve), la pondération 30/70 donne +1,81 à +2,25 % par semaine, soit ×2,54 à ×3,18 sur 52 semaines (approximation à poids constants).
+  - La réserve de liquidités de la phase 1 est maintenue ; elle réduit d'autant le rendement du portefeuille entier.
+  - Drawdown global visé : 10 %.
+- **Protections : aucun assouplissement.** Restent obligatoires :
+  - le veto anti-rug et les gardiens existants ;
+  - le Risk Commander et le blocage des entrées en quarantaine (#204) ;
+  - les vetos d'actualité de FLASH ;
+  - les plafonds de risque.
+
+  Aucune cible ne peut justifier de passer outre un veto.
+- **Recherche autorisée pour atteindre ces cibles** : recherche événementielle et narratives, à partir des seuls historiques autorisés.
+  - Sources : archives d'annonces publiques déjà utilisées (FLASH, catalogues Binance des cotations et des retraits) et historiques de prix déjà autorisés.
+  - Réutilisation : OMEGA, FLASH, PHANTOM (portefeuilles fictifs parallèles pour les ablations) et le moteur existant.
+  - Chaque expérience est préenregistrée, et tous les échecs sont conservés.
+- **Lecture des cibles.**
+  - Comme la cible multi-actifs de +1,30 % par semaine, ces cibles sont des repères, jamais des critères de validation.
+  - Chaque bilan mesure l'écart entre les résultats nets obtenus et ces cibles.
+  - Une stratégie n'est retenue qu'au standard du cadrage multi-actifs : validation individuelle et contribution marginale positive, sur une période non utilisée pour la sélectionner.
