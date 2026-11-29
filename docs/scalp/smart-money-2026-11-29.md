@@ -172,6 +172,19 @@ Le portefeuille de 30 €, les tests et le témoin sont calculés hors de Dune, 
 - l'apport marginal sur le témoin ;
 - la distance à +1,50 % par semaine et l'écart à R2.
 
+### 3.2 Précisions demandées par la revue de GPT Work sur `003a9de`
+
+Ces règles complètent la section 3.1 et sont figées avec elle. Elles seront recopiées dans le préenregistrement.
+
+| Point de la revue | Règle figée |
+|---|---|
+| **Transactions à plusieurs segments** | L'unité est le couple (`tx_id`, `trader_id`). Tous ses segments sont agrégés : quantité nette du jeton reçue (achat) ou cédée (vente), et montant USD égal à la somme des segments réglés en SOL/WSOL ou en USDC. Le jeton intermédiaire d'une route Jupiter ne crée aucun cycle. Une transaction qui achète et vend le même jeton (aller-retour interne) est exclue ; elle est comptée et publiée. |
+| **Seuils encore qualitatifs** | « Revendeur » : un portefeuille qui revend plus de 50 % de son lot moins de 30 s après l'achat, dans plus de la moitié de ses cycles des 30 derniers jours. Robots : plus de 200 échanges par jour en moyenne sur 30 jours. Créateur ou sniper : achat dans la première minute du premier échange d'un jeton, puis vente de plus de 50 % dans les 10 minutes. Tirage de Q3 : graine 20261129. |
+| **Témoin introuvable** | Le témoin est l'achat non qualifié de 50 à 5 000 USD le plus proche dans le temps, à 10 minutes au plus. En cas d'égalité, on retient le montant le plus proche, puis le `tx_id` le plus petit. Sans témoin, le signal reste dans les tests V1 et V2 mais sort du test d'apport marginal. Le nombre de signaux sans témoin est publié. Au-delà de 30 % de signaux sans témoin, l'apport marginal est déclaré « non concluant ». |
+| **Provenance du change** | EUR/USD : clôture journalière de `EURUSDT` au comptant, prise dans les archives Binance déjà autorisées. Le dépôt la lit déjà ainsi (`sentinelle/costs/plan.py`, `daily_closes(archive, "EURUSDT")`). On retient la clôture de la veille de l'entrée, ce qui est causal. Hypothèse déclarée : USDT = USD. |
+| **Coûts à la taille réellement négociée** | Ils sont calculés transaction par transaction, à la mise réelle convertie en USD au change de la veille ; ils ne sont pas ramenés à la mise de référence de 1,50 USD (limite de #214). Frais du DEX : 0,3 % par échange (`memecoin_simulator.DEX_FEE`, hypothèse de scénario). Impact : 1 % par échange, plancher du modèle `memecoin_simulator.value`. La liquidité du pool, qui fixerait l'impact au-delà de ce plancher, n'est pas dans la table : c'est une limite déclarée. Réseau : 0,002 USD par échange, valeur nominale du calibrateur (#214). À 12 €, l'aller-retour coûte donc environ 2,63 %. Stress : tous ces coûts doublés. |
+| **Rôles** | Les options restent séparées : A est une source prospective distincte, B un contrôle de prix ; aucun de ces choix ne déclenche C100. GPT Work garde l'évaluation sur le capital total ; Claude, le signal et le dossier de provenance. |
+
 ## 4. Source privilégiée pour SM1 : Dune (option C), à autoriser par le propriétaire
 
 **Décision du propriétaire du 29 novembre.** L'option C (Dune) devient la source privilégiée de SM1. Les options A et B restent complémentaires. Les conditions ci-dessous ont été vérifiées sur les pages publiques de Dune le 29 novembre. Aucune requête n'a été faite et aucun compte n'a été ouvert.
