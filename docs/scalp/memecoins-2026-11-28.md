@@ -192,6 +192,61 @@ Les tableaux ci-dessus (v1.0) restent la référence publiée ; aucun chiffre n'
 
 **Attentes déclarées avant calcul : C1 à C3 confirmées.** Verdict inchangé : aucune candidate.
 
+### Version 1.3 : aucun lot vendu sans sortie cotée (réexamen de GPT Work sur `54e86a8`)
+
+**Défaut relevé.** En v1.1 et v1.2, une position encore ouverte en fin d'historique était vendue à la dernière clôture, même quand la dernière heure n'était pas cotée (`flux_memecoins.py` L238–244). Le portefeuille transformait ensuite ce produit en liquidités (L339–351). Le drapeau `fin_historique_cotee` ne distinguait donc pas ces liquidités d'une simple estimation.
+
+**Reproduction avant correction, sur `54e86a8`.**
+- **Lot de la revue** (25 heures, achat à 23, X1, 0,001 par côté, dernière heure non cotée) : la v1.2 vend à l'heure 24, qui n'est pas cotée ; −0,1999 % compté comme encaissé.
+- **Portefeuille** (événement 9 h avant la fin, dernière heure non cotée) : 1 transaction et 1 clôture forcée ; capital final de 29,94 €, entièrement en liquidités, avec 0,03 € de frais de vente comptés comme payés.
+
+**Correction (v1.3).**
+- Plus aucune vente en fin d'historique : sans sortie cotée, le lot reste ouvert.
+- Le portefeuille distingue trois valeurs :
+  - les **liquidités** ;
+  - la **marque indicative** : dernière heure cotée, frais de vente déduits, jamais encaissée ;
+  - la **valeur réalisable indéterminée** : dernière heure non cotée.
+- Seuls les lots clôturés comptent comme transactions, et seuls les frais réellement payés sont comptés.
+- Le verdict de chaque sortie est publié sous trois conventions, avec Holm recalculé pour chacune :
+  - la marque indicative, convention principale ;
+  - le lot ouvert valant zéro, pire cas ;
+  - l'exclusion, convention de la v1.0, biaisée, gardée pour comparaison.
+- Code `55fb318`. Préenregistrement `0a83faf`, 16 h 48 min 24 s UTC. Un seul calcul.
+- Les v1.0, v1.1 et v1.2 ont été rejouées avec ce code : résultats identiques au bit près aux publications. Elles sont conservées dans `archives`.
+
+**Nombre de cas.**
+
+| | X1 | X2 | X3 | X4 | X5 |
+|---|---|---|---|---|---|
+| Lots ouverts, étude par jeton | 1 | 1 | 1 | 1 | 0 |
+| Lots ouverts, portefeuille de 30 € | 1 | 0 | 1 | 1 | 0 |
+| Dont dernière heure non cotée | 0 | 0 | 0 | 0 | 0 |
+
+Le lot ouvert du portefeuille est le même pour X1, X3 et X4 : BONK, acheté le 31 août 2026 à 10 h. Il porte 80 % du capital.
+
+**Sensibilité du verdict (portefeuille de 30 €).**
+
+| Convention | X1 | X2 | X3 | X4 | X5 |
+|---|---|---|---|---|---|
+| Marque indicative : semaine, drawdown | −0,152 %, 60,6 % | +0,182 %, 63,4 % | +0,127 %, 54,6 % | +0,248 %, 64,4 % | +0,426 %, 41,6 % |
+| Composition finale : liquidités + marque indicative | 3,77 € + 15,33 € | 51,47 € + 0 € | 8,63 € + 35,13 € | 12,33 € + 50,21 € | 106,09 € + 0 € |
+| Lot ouvert à zéro : semaine, drawdown | −0,696 %, 91,7 % | inchangé | −0,419 %, 88,9 % | −0,299 %, 92,9 % | inchangé |
+| Exclusion : semaine, drawdown | −0,157 %, 60,6 % | +0,182 %, 63,4 % | +0,122 %, 54,6 % | +0,243 %, 64,3 % | +0,426 %, 41,6 % |
+| p de Holm : marque, zéro, exclusion | 0,634 ; 0,951 ; 0,634 | 0,421 ; 0,951 ; 0,429 | 0,209 ; 0,834 ; 0,194 | 0,289 ; 0,867 ; 0,271 | 0,048 sous les trois |
+| Candidate | non, sous les trois | non | non | non | non |
+
+Sous la marque indicative, les rendements géométriques et les drawdowns sont identiques à la v1.2 : la marque nette égale l'ancienne vente à la dernière clôture. Le portefeuille compte en revanche une transaction clôturée de moins pour X1, X3 et X4.
+
+**Attentes déclarées avant calcul.**
+- D1 à D4 confirmées :
+  - verdict inchangé, aucune candidate ;
+  - aucun lot ouvert sur une dernière heure non cotée ;
+  - verdict identique sous les trois conventions ;
+  - X5 garde une p de Holm de 0,048.
+- **D5 infirmée en partie.** Elle annonçait 0 lot ouvert pour X2 dans l'étude par jeton ; il y en a 1. L'attente reprenait par erreur les clôtures forcées du portefeuille. Les comptes du portefeuille sont bien ceux annoncés.
+
+Ce résultat porte sur Binance, marché centralisé ; il ne dit rien des pools Solana.
+
 ## 4. Opportunités asymétriques : ce qui est testable avec les données autorisées
 
 | Piste | Testable aujourd'hui ? | Donnée manquante |
@@ -267,6 +322,9 @@ python -m pytest tests/test_scalp_flux_memecoins.py -q
 python -m sentinelle.scalp.flux_memecoins --cache data/scalp-cache --out $env:TEMP\flux-memecoins-essai.json --trials ""
 python -m sentinelle.scalp.flux_memecoins --cache data/scalp-cache --out $env:TEMP\flux-memecoins-v10.json --trials "" --version 1.0
 python -m sentinelle.scalp.flux_memecoins --cache data/scalp-cache --out $env:TEMP\flux-memecoins-v11.json --trials "" --version 1.1
+python -m sentinelle.scalp.flux_memecoins --cache data/scalp-cache --out $env:TEMP\flux-memecoins-v12.json --trials "" --version 1.2
 ```
+
+La première exécution de `flux_memecoins` utilise la version 1.3, par défaut. Les lots ouverts et le verdict sous les trois conventions figurent dans `sensibilite_du_verdict` du fichier produit.
 
 La seconde commande télécharge les archives mensuelles vérifiées (environ 460 Mo) si elles ne sont pas en cache. Elle affiche ensuite le résumé des cinq sorties et les six tests avec leur p de Holm.
