@@ -49,6 +49,11 @@ la dernière heure de l'historique n'est plus exclue (l'exclusion dépendait d'u
 position ne se clôturait pas avant la fin des données) ; elle est vendue à la dernière clôture, frais compris, et
 marquée comme clôture forcée. La version 1.0 reste rejouable (--version 1.0) et ses résultats sont archivés.
 
+Version 1.2 (revue indépendante de GPT Work sur c3af778, préenregistrée avant calcul) : la valeur marquée à chaque clôture,
+qui sert au drawdown, est la valeur liquidative nette (frais de vente déduits) ; l'empreinte des séries inclut le masque
+des heures cotées ; une clôture forcée en fin d'historique indique si la dernière heure était cotée. Les versions 1.0 et
+1.1 restent rejouables (--version) et leurs résultats sont archivés.
+
 Lancement : python -m sentinelle.scalp.flux_memecoins --cache data/scalp-cache
 """
 
@@ -77,8 +82,11 @@ CAPITAL_EUR, FLOOR_EUR, INVEST_SHARE = 30.0, 10.0, 0.80
 TARGET_WEEK, TARGET_DD, ALPHA, BOOT, SEED = 0.06, 0.10, 0.05, 5000, 20261128
 EXITS = ("X1_integrale", "X2_progressive", "X3_suiveur_adaptatif", "X4_protection", "X5_demande_disparue")
 MAX_HOLD_H, X1_HOLD_H = 72, 24
-VERSIONS = {"1.0": "exclure", "1.1": "marquer"}  # traitement d'une position encore ouverte à la fin de l'historique
-VERSION = "1.1"
+# Traitement d'une position encore ouverte à la fin de l'historique, et valeur marquée pendant la détention :
+# 1.0 exclut la position ; 1.1 la vend à la dernière clôture ; 1.2 marque en plus chaque heure à la valeur liquidative
+# nette (frais de vente déduits) et inclut le masque des heures cotées dans l'empreinte des séries.
+VERSIONS = {"1.0": "exclure", "1.1": "marquer", "1.2": "marquer_net"}
+VERSION = "1.2"
 FIELDS = ("o", "h", "l", "c", "v", "tb", "cote")
 
 
@@ -122,8 +130,10 @@ def load(cache, client) -> dict[str, pd.DataFrame]:
     return out
 
 
-def fingerprint(frame: pd.DataFrame) -> str:
-    return hashlib.sha256(frame[["o", "h", "l", "c", "v", "tb"]].to_csv(float_format="%.17g", lineterminator="\n").encode()).hexdigest()
+def fingerprint(frame: pd.DataFrame, quoted_mask: bool = False) -> str:
+    """Empreinte SHA-256 des séries ; depuis la version 1.2, le masque des heures cotées en fait partie."""
+    cols = ["o", "h", "l", "c", "v", "tb"] + (["cote"] if quoted_mask else [])
+    return hashlib.sha256(frame[cols].to_csv(float_format="%.17g", lineterminator="\n").encode()).hexdigest()
 
 
 # -- caractéristiques causales (connues à la clôture de l'heure t) ------------------------------------------------------
@@ -176,8 +186,10 @@ def run_exit(f: dict, k: int, policy: str, side: float, stake_eur: float = CAPIT
         state["sell_fees"] += qty * unit * price * side
         state["held"] -= qty
 
+    net = end == "marquer_net"  # version 1.2 : la marque est la valeur liquidative nette des frais de vente
+
     def mark(price):
-        return state["cash"] + state["held"] * unit * price
+        return state["cash"] + state["held"] * unit * price * ((1 - side) if net else 1.0)
 
     best, stage, pending, marks = entry, 0, False, []
     cap = k + (X1_HOLD_H if policy == "X1_integrale" else MAX_HOLD_H) - 1
@@ -229,9 +241,9 @@ def run_exit(f: dict, k: int, policy: str, side: float, stake_eur: float = CAPIT
         sell(c[i], 1.0)
         marks[-1] = state["cash"]
         return {"entree": k, "sortie": i, "rendement": state["cash"] - 1.0, "frais_achat": side, "frais_vente": state["sell_fees"],
-                "marques": np.array(marks), "fin_historique": True}
+                "marques": np.array(marks), "fin_historique": True, "fin_historique_cotee": bool(q[i])}
     return {"entree": k, "sortie": i, "rendement": state["cash"] - 1.0, "frais_achat": side, "frais_vente": state["sell_fees"],
-            "marques": np.array(marks), "fin_historique": False}
+            "marques": np.array(marks), "fin_historique": False, "fin_historique_cotee": None}
 
 
 # -- test ------------------------------------------------------------------------------------------------------------
@@ -378,7 +390,7 @@ def evaluate(feats: dict[str, dict], version: str = VERSION) -> dict:
         m, ms = trade_metrics(base["par_sortie"][x]), trade_metrics(stress["par_sortie"][x])
         pf, pf2 = portfolio(feats, x, SIDE, end), portfolio(feats, x, STRESS, end)
         exits[x] = {**m, "esperance_nette_couts_doubles": ms["esperance_nette"], "portefeuille_30_eur": pf, "portefeuille_30_eur_couts_doubles": pf2}
-        if end == "marquer":
+        if end != "exclure":
             exits[x]["clotures_forcees_fin_historique"] = int(sum(r["fin_historique"] for r in base["par_sortie"][x]))
         if (test["significatif_holm_5pct"] and (ms["esperance_nette"] or 0) > 0 and pf["drawdown_max"] <= TARGET_DD
                 and pf["geometrique_hebdomadaire"] > 0):
@@ -402,7 +414,8 @@ def main(argv=None):
     res = evaluate({n: features(fr) for n, fr in frames.items()}, args.version)
     series = {n: {"symbole": TOKENS[n][0], "debut": pd.Timestamp(int(fr.index[0]), unit="ms").strftime("%Y-%m-%d %H:%M"),
                   "fin": pd.Timestamp(int(fr.index[-1]), unit="ms").strftime("%Y-%m-%d %H:%M"), "heures": int(len(fr)),
-                  "heures_cotees": int(fr["cote"].sum()), "sha256": fingerprint(fr)} for n, fr in frames.items()}
+                  "heures_cotees": int(fr["cote"].sum()), "sha256": fingerprint(fr, VERSIONS[args.version] == "marquer_net")}
+              for n, fr in frames.items()}
     out = {"schema": "scalp-flux-memecoins-v1", "version": args.version, "fin_historique": VERSIONS[args.version],
            "status": "préenregistré ; historique de marché centralisé (Binance), pas de pools Solana ; simulation exclusive ; aucune promotion",
            "parametres": {"volume": VOLUME_JUMP, "part_acheteuse": BUY_SHARE, "variation_heure": list(HOUR_MOVE), "variation_24h_max": DAY_MOVE_MAX,

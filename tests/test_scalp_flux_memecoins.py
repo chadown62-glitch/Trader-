@@ -203,7 +203,44 @@ def test_main_keeps_the_previous_version_results_in_full(monkeypatch, tmp_path):
     monkeypatch.setattr(F, "load", lambda *a, **k: frames)
     out = tmp_path / "r.json"
     first = F.main(["--out", str(out), "--trials", "", "--version", "1.0"])
-    F.main(["--out", str(out), "--trials", ""])
+    second = F.main(["--out", str(out), "--trials", "", "--version", "1.1"])
     saved = json.loads(out.read_text(encoding="utf-8"))
     assert saved["version"] == "1.1" and saved["fin_historique"] == "marquer"
     assert saved["archives"]["1.0"]["sorties"] == json.loads(json.dumps(first["sorties"], default=float))
+    F.main(["--out", str(out), "--trials", ""])  # version 1.2 par défaut
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert saved["version"] == "1.2" and set(saved["archives"]) == {"1.0", "1.1"}
+    assert saved["archives"]["1.1"]["sorties"] == json.loads(json.dumps(second["sorties"], default=float))
+    assert saved["archives"]["1.0"]["sorties"] == json.loads(json.dumps(first["sorties"], default=float))
+
+
+# -- version 1.2 (revue de GPT Work sur c3af778 : valeur marquée nette, empreinte avec le masque coté) -------------------
+def _flat_quoted(n=25):
+    idx = pd.Index(T0 + F.HOUR_MS * np.arange(n, dtype="int64"), name="t")
+    return pd.DataFrame({"o": 1.0, "h": 1.0, "l": 1.0, "c": 1.0, "v": 100.0, "tb": 50.0, "cote": True}, index=idx)
+
+
+def test_v1_2_marks_every_held_hour_at_its_net_liquidation_value():
+    f = F.features(_flat_quoted())
+    old, new = F.run_exit(f, 10, "X1_integrale", 0.001, end="marquer"), F.run_exit(f, 10, "X1_integrale", 0.001, end="marquer_net")
+    assert old["marques"][0] == pytest.approx(0.999)  # v1.1 : frais de vente non déduits
+    assert new["marques"][0] == pytest.approx(0.999 * 0.999)  # v1.2 : valeur liquidative nette
+    assert new["rendement"] == pytest.approx(old["rendement"]) and new["marques"][-1] == pytest.approx(1 + new["rendement"])
+
+
+def test_v1_2_keeps_the_reviewers_terminal_lot_and_says_whether_its_last_hour_was_quoted():
+    frame = _flat_quoted()
+    f = F.features(frame)
+    assert F.run_exit(f, 23, "X1_integrale", 0.001, end="exclure") is None  # contre-exemple de la revue (v1.0)
+    r = F.run_exit(f, 23, "X1_integrale", 0.001, end="marquer_net")
+    assert r["fin_historique"] and r["fin_historique_cotee"] is True and r["rendement"] == pytest.approx(0.999 ** 2 - 1)
+    frame.iloc[-1, frame.columns.get_loc("cote")] = False
+    r = F.run_exit(F.features(frame), 23, "X1_integrale", 0.001, end="marquer_net")
+    assert r["fin_historique"] and r["fin_historique_cotee"] is False
+
+
+def test_v1_2_fingerprint_changes_with_the_quoted_mask():
+    a, b = _flat_quoted(), _flat_quoted()
+    b.iloc[-1, b.columns.get_loc("cote")] = False
+    assert F.fingerprint(a) == F.fingerprint(b)  # empreinte v1.0 et v1.1, conservée pour leurs rejeux
+    assert F.fingerprint(a, True) != F.fingerprint(b, True)
