@@ -173,6 +173,25 @@ Le correctif est une option rétrocompatible (`sale_accounting="slice"`) qui rep
 
 Les tableaux ci-dessus (v1.0) restent la référence publiée ; aucun chiffre n'y a été réécrit.
 
+### Version 1.2 : marques nettes et empreinte complète (revue indépendante de GPT Work sur `c3af778`)
+
+**Défauts relevés.**
+- La valeur marquée pendant la détention, qui sert au drawdown, ne déduisait pas les frais de vente restants. Par exemple, une marque de 0,999 au lieu de 0,998001 de valeur liquidative nette.
+- L'empreinte des séries ignorait le masque des heures cotées.
+- Le contre-exemple du lot terminal (25 heures cotées, signal à 22) est déjà corrigé par la v1.1. La v1.2 indique en plus si la dernière heure était cotée.
+
+**Correction (v1.2).**
+- Préenregistrement : `4d60339`, 2 h 27 min 59 s UTC.
+- Un seul calcul.
+- La v1.0 et la v1.1 ont été rejouées et sont identiques aux résultats publiés. Elles sont conservées dans `archives`.
+
+**Impact sur les chiffres publiés.**
+- Les espérances par transaction, les capitaux finaux, les rendements géométriques et les p de Holm sont identiques à la v1.1.
+- Seuls les drawdowns bougent, de 0,02 point au plus : X2 passe de 63,42 % à 63,44 %.
+- Les capitaux minimaux baissent de 2 à 3 centimes.
+
+**Attentes déclarées avant calcul : C1 à C3 confirmées.** Verdict inchangé : aucune candidate.
+
 ## 4. Opportunités asymétriques : ce qui est testable avec les données autorisées
 
 | Piste | Testable aujourd'hui ? | Donnée manquante |
@@ -247,6 +266,7 @@ Le simulateur Solana existant ne force aucune entrée : zéro entrée si aucun l
 python -m pytest tests/test_scalp_flux_memecoins.py -q
 python -m sentinelle.scalp.flux_memecoins --cache data/scalp-cache --out $env:TEMP\flux-memecoins-essai.json --trials ""
 python -m sentinelle.scalp.flux_memecoins --cache data/scalp-cache --out $env:TEMP\flux-memecoins-v10.json --trials "" --version 1.0
+python -m sentinelle.scalp.flux_memecoins --cache data/scalp-cache --out $env:TEMP\flux-memecoins-v11.json --trials "" --version 1.1
 ```
 
 La seconde commande télécharge les archives mensuelles vérifiées (environ 460 Mo) si elles ne sont pas en cache. Elle affiche ensuite le résumé des cinq sorties et les six tests avec leur p de Holm.
