@@ -103,3 +103,30 @@ def test_main_writes_the_two_holm_tests_and_the_combination(monkeypatch, tmp_pat
     assert {"r2_seul_30_eur", "combine_30_eur", "apport_marginal"} <= set(saved["combinaison_avec_r2"])
     assert json.loads((tmp_path / "t.jsonl").read_text(encoding="utf-8"))["kind"] == "result"
     assert out["candidate_observation_prospective"] is False
+
+
+# -- version 1.1 (audit de GPT Work sur d6a7d29) -------------------------------------------------------------------------
+def test_v1_1_the_initial_capital_is_the_first_peak_of_the_drawdown():
+    eq = pd.Series([24.0, 24.0], index=pd.to_datetime(["2024-01-01", "2024-01-02"]))
+    assert A.curve_stats(eq, 30.0, "1.0")["drawdown_max"] == 0.0  # contre-exemple de la revue (v1.0)
+    assert A.curve_stats(eq, 30.0, "1.1")["drawdown_max"] == pytest.approx(0.20)
+
+
+def test_v1_1_a_missing_r2_day_is_reported_as_missing_coverage_not_as_cash():
+    start, end = T0, T0 + 9 * A.DAY_MS + 23 * F.HOUR_MS
+    hours = pd.to_datetime(np.arange(start, end + F.HOUR_MS, F.HOUR_MS), unit="ms")
+    days = np.arange(start // A.DAY_MS, end // A.DAY_MS + 1)
+    r2 = pd.Series(0.01, index=np.delete(days, [3, 4]))  # deux jours sans rendement R2
+    out = A.combine(pd.Series(15.0, index=hours), r2, start, end)
+    cover = out["couverture_r2_manquante"]
+    assert cover["jours"] == 2 and cover["dates"] == [str(pd.Timestamp(int(d) * A.DAY_MS, unit="ms").date()) for d in days[[3, 4]]]
+
+
+def test_v1_1_two_sleeves_with_r2_rapide_are_marked_each_monday():
+    t = pd.date_range("2024-09-02", "2024-12-30", freq="D")
+    x5 = pd.Series(15.0, index=t)  # poche X5 restée en liquidités
+    rapide = pd.Series(np.linspace(1.0, 1.1, len(t)), index=t)
+    out = A.combine_curves(x5, rapide, "2024-09-02", "2024-12-30")
+    assert out["temoin_seul_30_eur"]["capital_final_eur"] == pytest.approx(30 * 1.1, rel=1e-6)
+    assert out["combine_30_eur"]["capital_final_eur"] == pytest.approx(15 + 15 * 1.1, rel=1e-6)
+    assert not out["apport_marginal_favorable"] and out["correlation_hebdomadaire"] is None

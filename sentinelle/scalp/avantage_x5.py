@@ -61,6 +61,12 @@ TARGET_WEEK, TARGET_DD, ALPHA, BOOT, SEED = 0.015, 0.10, 0.05, 5000, 20261129
 DAY_MS = 86_400_000
 # Statistiques publiées de R2 (research/scalp-v1/recherche-v1.json, controle_biais_de_survie, « R2, fenêtre toutes »).
 R2_PUBLISHED = {"return_pct": 358.5298576055033, "max_drawdown_pct": 21.27342537754584, "mean_week_pct": 0.481596124634228}
+# Version 1.1 (audit de GPT Work sur d6a7d29, préenregistrée) : le capital initial est le premier sommet du drawdown ; un
+# jour sans rendement R2 est compté comme couverture manquante (dates publiées), jamais comme du cash ; R2 rapide (#137),
+# témoin principal, est ajouté sur sa fenêtre commune. La 1.0 reste rejouable (--version 1.0).
+VERSIONS, VERSION = ("1.0", "1.1"), "1.1"
+RAPIDE_WINDOW = ("2024-09-02", "2026-08-31")
+R2_RAPIDE_PUBLISHED = {"return_pct": 14.44206103382999, "max_drawdown_pct": 8.93675667063989, "trades": 437}
 
 
 def _ms(text: str) -> int:
@@ -138,13 +144,16 @@ def portfolio_curve(feats: dict[str, dict], capital: float = F.CAPITAL_EUR, poli
                 "frais_eur": float(fees), "lot_ouvert_fin_historique": open_lot, **curve_stats(eq, capital)}
 
 
-def curve_stats(eq: pd.Series, capital: float) -> dict:
-    """Rendement géométrique hebdomadaire (semaines du dimanche), drawdown sur la courbe marquée, capital final."""
+def curve_stats(eq: pd.Series, capital: float, version: str | None = None) -> dict:
+    """Rendement géométrique hebdomadaire (semaines du dimanche), drawdown sur la courbe marquée, capital final. Depuis
+    la 1.1, le capital initial est le premier sommet (une courbe qui commence sous le capital a un drawdown)."""
     weeks = len(eq.resample("W-SUN").last())
     final = float(eq.iloc[-1])
     geo = float((final / capital) ** (1 / weeks) - 1) if weeks and final > 0 else -1.0
+    values = eq.to_numpy(float) if (version or VERSION) == "1.0" else np.r_[capital, eq.to_numpy(float)]
+    dd = float(np.max(1 - values / np.maximum.accumulate(values)))
     return {"capital_final_eur": final, "semaines": weeks, "geometrique_hebdomadaire": geo,
-            "drawdown_max": float((1 - eq / eq.cummax()).max()), "ecart_a_l_objectif_points": float((geo - TARGET_WEEK) * 100)}
+            "drawdown_max": dd, "ecart_a_l_objectif_points": float((geo - TARGET_WEEK) * 100)}
 
 
 # -- incertitude ---------------------------------------------------------------------------------------------------------
@@ -186,13 +195,15 @@ def r2_check(stats: dict) -> dict:
 def daily(eq_hourly: pd.Series) -> pd.Series:
     """Valeur à la dernière heure de chaque jour UTC, indexée par numéro de jour."""
     d = eq_hourly.resample("D").last()
-    return pd.Series(d.to_numpy(), index=(d.index.asi8 // 10**6 // DAY_MS).astype(int))
+    days = (d.index - pd.Timestamp("1970-01-01")) // pd.Timedelta(days=1)  # indépendant de l'unité interne (pandas 2 ou 3)
+    return pd.Series(d.to_numpy(), index=np.asarray(days, dtype=int))
 
 
 def combine(x5_sleeve: pd.Series, r2_returns: pd.Series, start_ms: int, end_ms: int, sleeve: float = SLEEVE_EUR) -> dict:
     """Deux poches sans rééquilibrage : R2 (15 €) et X5 (15 €, plancher de 10 € réel). Mesures sur la fenêtre commune."""
     d0, d1 = start_ms // DAY_MS, end_ms // DAY_MS
     x5 = daily(x5_sleeve).loc[d0:d1]
+    missing = x5.index.difference(r2_returns.index)  # jours sans rendement R2 : couverture manquante, jamais du cash
     r = r2_returns.loc[d0:d1].reindex(x5.index).fillna(0.0)
     r2_eq = sleeve * (1 + r).cumprod()
     total = x5 + r2_eq
@@ -202,7 +213,8 @@ def combine(x5_sleeve: pd.Series, r2_returns: pd.Series, start_ms: int, end_ms: 
     wx, wr = weekly(x5), weekly(r2_eq)
     corr = float(wx.corr(wr)) if len(wx) > 2 and wx.std() > 0 and wr.std() > 0 else None  # indéfinie si une poche est plate
     out = {"r2_seul_30_eur": curve_stats(r2_alone, 2 * sleeve), "combine_30_eur": curve_stats(as_time(total), 2 * sleeve),
-           "correlation_hebdomadaire_x5_r2": corr, "jours": int(len(total))}
+           "correlation_hebdomadaire_x5_r2": corr, "jours": int(len(total)),
+           "couverture_r2_manquante": {"jours": int(len(missing)), "dates": [str(pd.Timestamp(int(d) * DAY_MS, unit="ms").date()) for d in missing[:50]]}}
     out["apport_marginal"] = {
         "geometrique_points": float((out["combine_30_eur"]["geometrique_hebdomadaire"] - out["r2_seul_30_eur"]["geometrique_hebdomadaire"]) * 100),
         "drawdown_points": float((out["combine_30_eur"]["drawdown_max"] - out["r2_seul_30_eur"]["drawdown_max"]) * 100)}
@@ -210,8 +222,50 @@ def combine(x5_sleeve: pd.Series, r2_returns: pd.Series, start_ms: int, end_ms: 
     return out
 
 
+def r2_rapide(cache) -> tuple[pd.Series, dict]:
+    """R2 rapide (#137) rejoué par le code publié (rapide, variante suiveuse, filtre des meneuses) : courbe normalisée."""
+    from . import desk, rapide
+
+    rules = rapide.SUIVEUSE
+    try:  # cache du moteur rapide ; illisible (autre version de pandas) : alertes reconstruites par le code publié
+        cands, _opens, closes = pd.read_pickle(Path(cache) / f"rapide-{rules.exit}-2024-01-2026-08.pkl")
+    except Exception:
+        cands, _opens, closes = rapide.build(cache, "2024-01", "2026-08", rules=rules)
+    start, end = rapide.month_bounds("2024-09")[0], rapide.month_bounds("2026-08")[1] + 1
+    result = desk.run(cands, rapide.gate(cands, rapide.open_markets(closes, rules)), start, end)
+    check = {"publie": R2_RAPIDE_PUBLISHED, "reproduit": {k: float(result["metrics"][k]) for k in R2_RAPIDE_PUBLISHED}}
+    check["identique"] = all(abs(check["reproduit"][k] - v) < 1e-9 for k, v in R2_RAPIDE_PUBLISHED.items())
+    curve = sorted(result["curve"])
+    eq = pd.Series([v for _, v in curve], index=pd.to_datetime([t for t, _ in curve], unit="ms"))
+    return eq[~eq.index.duplicated(keep="last")] / result["capital"], check
+
+
+def _at(eq: pd.Series, when) -> float:
+    before = eq.loc[:when]
+    return float(before.iloc[-1]) if len(before) else float(eq.iloc[0])
+
+
+def combine_curves(x5_sleeve: pd.Series, witness: pd.Series, start: str, end: str, sleeve: float = SLEEVE_EUR) -> dict:
+    """Poche X5 de 15 € (sa courbe) et poche témoin de 15 € (courbe normalisée), sans rééquilibrage, marquées chaque lundi."""
+    grid = pd.date_range(pd.Timestamp(start), pd.Timestamp(end), freq="W-MON")
+    a = pd.Series([_at(x5_sleeve, t) for t in grid], index=grid) / sleeve
+    b = pd.Series([_at(witness, t) for t in grid], index=grid)
+    b = b / b.iloc[0]
+    combo, alone = sleeve * a + sleeve * b, 2 * sleeve * b
+    ra, rb = a.pct_change().dropna(), b.pct_change().dropna()
+    corr = float(ra.corr(rb)) if len(ra) > 2 and ra.std() > 0 and rb.std() > 0 else None
+    out = {"temoin_seul_30_eur": curve_stats(alone, 2 * sleeve), "combine_30_eur": curve_stats(combo, 2 * sleeve),
+           "correlation_hebdomadaire": corr, "semaines_marquees": int(len(grid))}
+    out["apport_marginal"] = {
+        "geometrique_points": float((out["combine_30_eur"]["geometrique_hebdomadaire"] - out["temoin_seul_30_eur"]["geometrique_hebdomadaire"]) * 100),
+        "drawdown_points": float((out["combine_30_eur"]["drawdown_max"] - out["temoin_seul_30_eur"]["drawdown_max"]) * 100)}
+    out["apport_marginal_favorable"] = bool(out["apport_marginal"]["geometrique_points"] >= 0 and out["apport_marginal"]["drawdown_points"] <= 0)
+    return out
+
+
 # -- évaluation ----------------------------------------------------------------------------------------------------------
-def evaluate(frames: dict[str, pd.DataFrame], r2_returns: pd.Series, memecoin_frames: dict | None = None) -> dict:
+def evaluate(frames: dict[str, pd.DataFrame], r2_returns: pd.Series, memecoin_frames: dict | None = None,
+             rapide: pd.Series | None = None) -> dict:
     start, end = (_ms(x) for x in WINDOW)
     feats = restrict({n: F.features(fr) for n, fr in frames.items()}, start, end)
     base, stress = F.study(feats, F.SIDE, END), F.study(feats, F.STRESS, END)
@@ -227,6 +281,10 @@ def evaluate(frames: dict[str, pd.DataFrame], r2_returns: pd.Series, memecoin_fr
     combo = combine(sleeve, r2_returns, start, end)
     replicated = bool(tests[0]["significatif_holm_5pct"] and (m2["esperance_nette"] or 0) > 0)
     extra = {}
+    if rapide is not None and VERSION != "1.0":  # témoin principal (#137) sur sa fenêtre : poche X5 de 15 € ouverte le 2 septembre 2024
+        a, b = _ms(RAPIDE_WINDOW[0] + " 00:00"), _ms(RAPIDE_WINDOW[1] + " 23:00")
+        rsleeve, rpf = portfolio_curve(restrict(feats, a, b), capital=SLEEVE_EUR, start_ms=a, end_ms=b)
+        extra["avec_r2_rapide"] = {"fenetre": list(RAPIDE_WINDOW), "poche_x5_15_eur": rpf, **combine_curves(rsleeve, rapide, *RAPIDE_WINDOW)}
     if memecoin_frames:  # descriptif, EN ÉCHANTILLON : les données de #215, qui ont servi à trouver X5 ; jamais jugé
         a, b = (_ms(x) for x in MEMECOIN_WINDOW)
         mf = restrict({n: F.features(fr) for n, fr in memecoin_frames.items()}, a, b)
@@ -242,19 +300,25 @@ def evaluate(frames: dict[str, pd.DataFrame], r2_returns: pd.Series, memecoin_fr
                       "ecart_moyen": float(fwd["ecart"].mean()) if len(fwd) else None},
             "tests": tests, "portefeuille_x5_30_eur": pf30, "portefeuille_x5_30_eur_couts_doubles": pf30_2,
             "poche_x5_15_eur": pf15, "combinaison_avec_r2": combo, "replication": replicated,
-            "candidate_observation_prospective": bool(replicated and combo["apport_marginal_favorable"])}
+            "candidate_observation_prospective": bool(replicated and combo["apport_marginal_favorable"]
+                                                       and extra.get("avec_r2_rapide", {}).get("apport_marginal_favorable", True))}
 
 
 def main(argv=None):
+    global VERSION
     ap = argparse.ArgumentParser(description="X5 hors échantillon (univers disjoint) et apport marginal à R2 (simulation)")
     ap.add_argument("--cache", default="data/scalp-cache", help="archives d'une minute des paires USDC")
     ap.add_argument("--r2-cache", default="data/scalp-cache", help="archives journalières de recherche-v1b")
     ap.add_argument("--r2-series", default="", help="série R2 déjà reproduite (.npz : returns, days), facultatif")
     ap.add_argument("--memecoins-cache", default="", help="cache de #215 : descriptif en échantillon, facultatif")
+    ap.add_argument("--rapide-cache", default="", help="cache du moteur rapide (R2 rapide, #137), version 1.1")
+    ap.add_argument("--version", choices=VERSIONS, default=VERSION)
     ap.add_argument("--out", default="research/scalp-v1/avantage-x5-v1.json")
     ap.add_argument("--trials", default="research/scalp-v1/trials.jsonl")
     args = ap.parse_args(argv)
+    VERSION = args.version  # lu par curve_stats et evaluate ; la 1.0 rejoue la publication de d6a7d29
     t0 = time.time()
+    rapide, rapide_check = (r2_rapide(args.rapide_cache) if args.rapide_cache and VERSION != "1.0" else (None, None))
     with httpx.Client(timeout=120, follow_redirects=True, headers={"User-Agent": "sentinelle-simulation"}) as client:
         frames = {n: fr.loc[: _ms(WINDOW[1])] for n, fr in load(args.cache, client).items()}
         if args.r2_series:
@@ -265,23 +329,32 @@ def main(argv=None):
             r2, check = r2_series(args.r2_cache, client)
         memes = ({n: fr.loc[: F.last_hour_ms()] for n, fr in F.load(args.memecoins_cache, client).items()}
                  if args.memecoins_cache else None)
-    res = evaluate(frames, r2, memes)
+    res = evaluate(frames, r2, memes, rapide)
     series = {n: {"symbole": UNIVERSE[n][0], "debut": pd.Timestamp(int(fr.index[0]), unit="ms").strftime("%Y-%m-%d %H:%M"),
                   "fin": pd.Timestamp(int(fr.index[-1]), unit="ms").strftime("%Y-%m-%d %H:%M"), "heures_cotees": int(fr["cote"].sum()),
                   "sha256": F.fingerprint(fr, True)} for n, fr in frames.items()}
     out = {"schema": "scalp-avantage-x5-v1", "status": "préenregistré ; règle X5 de #215 inchangée ; univers disjoint ; simulation exclusive ; aucune promotion",
-           "fenetre": list(WINDOW), "objectif": {"hebdomadaire": TARGET_WEEK, "drawdown": TARGET_DD}, "r2": check, "series": series,
-           **res, "seconds": round(time.time() - t0)}
+           "version": VERSION, "fenetre": list(WINDOW), "objectif": {"hebdomadaire": TARGET_WEEK, "drawdown": TARGET_DD}, "r2": check,
+           **({"r2_rapide": rapide_check} if rapide_check else {}), "series": series, **res, "seconds": round(time.time() - t0)}
+    previous = json.loads(Path(args.out).read_text(encoding="utf-8")) if Path(args.out).exists() else None
+    archives = dict(previous.get("archives", {})) if previous else {}
+    if previous and previous.get("version", "1.0") != VERSION:  # l'autre version, conservée en entier
+        archives[previous.get("version", "1.0")] = {k: v for k, v in previous.items() if k != "archives"}
+    if archives:
+        out["archives"] = archives
     Path(args.out).write_text(json.dumps(out, ensure_ascii=False, default=float) + "\n", encoding="utf-8")
     summary = {"x5": {k: res["x5"][k] for k in ("transactions", "esperance_nette", "esperance_nette_couts_doubles", "intervalle_95_esperance_nette")},
                "tests": {t["test"]: {"k": t["tirages_au_moins_aussi_extremes"], "B": t["tirages"], "p": t["p_unilaterale"], "p_holm": t["p_holm"]} for t in res["tests"]},
                "portefeuille_30_eur": {k: res["portefeuille_x5_30_eur"][k] for k in ("geometrique_hebdomadaire", "drawdown_max", "transactions", "capital_final_eur")},
                "combinaison": {k: res["combinaison_avec_r2"][k] for k in ("r2_seul_30_eur", "combine_30_eur", "correlation_hebdomadaire_x5_r2", "apport_marginal")},
                "replication": res["replication"], "candidate": res["candidate_observation_prospective"]}
+    if "avec_r2_rapide" in res:
+        summary["avec_r2_rapide"] = {k: res["avec_r2_rapide"][k] for k in ("temoin_seul_30_eur", "combine_30_eur", "correlation_hebdomadaire", "apport_marginal")}
     print(json.dumps(summary, ensure_ascii=False, default=float))
     if args.trials:
         with open(args.trials, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "engine": "avantage-x5-v1", "kind": "result", **summary},
+            engine = "avantage-x5-v1" if VERSION == "1.0" else f"avantage-x5-v{VERSION}"
+            fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "engine": engine, "kind": "result", **summary},
                                 ensure_ascii=False, default=float) + "\n")
     return out
 
