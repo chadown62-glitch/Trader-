@@ -44,3 +44,13 @@ def test_study_scales_with_capital_and_counts_each_outcome():
     assert (small["sous_le_minimum"], small["faisables"], small["regles_inconnues"]) == (1, 1, 1)
     large = faisabilite.study(trades, eq, opens, {"XUSDT": rules()}, 1000.0)
     assert large["faisables"] == 2 and large["part_faisable"] == pytest.approx(2 / 3, abs=1e-4)  # arrondi à 4 décimales
+
+def test_an_admitted_buy_can_leave_no_sellable_quantity_after_base_fees():
+    filt = rules(min_notional="10", step="0.01")
+    assert faisabilite.check_entry(100., 10., filt, version=1)["statut"] == "faisable"
+    actual = faisabilite.check_entry(100., 10., filt)
+    assert actual["statut"] == "aucun lot revendable"
+    d = pd.RangeIndex(10, 12)
+    marks = pd.DataFrame({"X": 100.}, index=d)
+    report = faisabilite.study([(11, "X", 1.)], pd.Series(1., index=d), marks, {"X": filt}, 10.)
+    assert report["aucun_lot_revendable"] == 1 and report["faisables"] == 0
