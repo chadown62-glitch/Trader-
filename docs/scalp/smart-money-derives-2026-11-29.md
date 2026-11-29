@@ -57,7 +57,7 @@ Simulation exclusivement ; aucune promotion.
 |---|---|---|---|---|---|---|---|---|
 | Rendement géométrique net par semaine | **+0,457 %** | +0,357 % | +0,177 % | 0 % | +0,314 % | +0,129 % | +0,044 % | +0,087 % |
 | Écart au palier de +1,50 % | **−1,04 point** | −1,14 point | −1,32 point | −1,50 point | −1,19 point | −1,37 point | −1,46 point | −1,41 point |
-| Drawdown | **41,8 %** | 47,3 % | 76,6 % | 0 % | 21,3 % | 8,9 % | 40,9 % | 21,1 % |
+| Drawdown | **41,8 %** | 47,3 % | 76,6 % | 0 % | 21,3 % | 8,9 % | 40,9 % | 21,1 % aux lundis ; **23,6 %** sur toute la courbe (v1.1) |
 | Capital final (30 €) | 98,95 € | 76,26 € | 47,63 € | 30 € | 68,07 € | 34,33 € | 31,41 € | 32,87 € |
 | Transactions | 208 ordres (42 % du temps investi) | 208 | 2 | 0 | — | 437 | — | — |
 | Coûts payés | 22,44 € | 38,62 € | — | 0 | — | — | — | — |
@@ -71,7 +71,7 @@ Simulation exclusivement ; aucune promotion.
 | Intervalle à 95 % de T1, par blocs mobiles de 20 jours | [−0,027 ; +0,495] point | — | **contient 0** |
 
 **Contribution marginale.**
-- **Avec R2 rapide (témoin principal) :** −0,04 point par semaine et +12,1 points de drawdown, pour une corrélation de 0,39. C'est **défavorable**.
+- **Avec R2 rapide (témoin principal) :** −0,04 point par semaine et +12,1 points de drawdown aux lundis, **+14,6 points sur toute la courbe** (v1.1), pour une corrélation de 0,39. C'est **défavorable**.
 - **Avec R2 annuel :** +0,08 point par semaine mais +10,9 points de drawdown, pour une corrélation de 0,53. C'est défavorable aussi, car le drawdown augmente.
 
 **Faisabilité à 30 €.**
@@ -116,6 +116,28 @@ Ces calculs ne changent ni la règle ni le verdict, mais ils en changent la lect
    - Pas d'historique Solana signé sans Dune.
    - La période réservée est protégée.
    - Aucune donnée de carnet historique fiable n'existe pour la microstructure (C042).
+
+## 7. Version 1.1 : les poches sur toute la courbe
+
+**Défaut.** La v1.0 comparait les deux poches aux seuls lundis (R2 rapide) ou aux seuls jours (R2 annuel). GPT Work a relevé ce même défaut sur #218 (revue `6104282764`) : un creux entre deux marques n'est pas vu. Une courbe 30 → 18 € le mercredi → 30 € avant le lundi donne 0 % de drawdown aux lundis, contre 40 % sur le chemin. Ce contre-exemple est codé en test ici aussi. Une valeur non finie n'était ni comptée ni bloquante.
+
+**Correction, avant toute revue de cette PR.**
+- Les statistiques des poches portent sur l'union des instants observés des deux courbes, bornes comprises.
+- Une valeur manquante rend la comparaison indéterminée.
+- Le marquage au pas de la v1.0 et le drawdown de fin de semaine sont publiés à part.
+- Le signal, les tests et le portefeuille H1 sont inchangés.
+- **Procédure.** Code `8e276c5`, préenregistrement `aecbf48` (19 h 34 min 37 s UTC), un seul calcul. La v1.0 est archivée intégralement.
+
+| Drawdown | Marquage v1.0 | Toute la courbe (v1.1) | Fin de semaine |
+|---|---|---|---|
+| R2 rapide seul | 8,94 % (lundis) | 8,94 % | 8,94 % |
+| R2 rapide + H1 (15 € + 15 €) | 21,06 % (lundis) | **23,58 %** (1 567 instants) | 21,06 % |
+| R2 annuel seul | 21,27 % (jours) | 21,27 % | 19,61 % |
+| R2 annuel + H1 (15 € + 15 €) | 32,13 % (jours) | 32,13 % (2 595 instants) | 30,72 % |
+
+- **Valeurs manquantes : 0.** Les deux comparaisons sont déterminées.
+- Face à R2 rapide, l'apport de H1 est de −0,04 point par semaine et de **+14,6 points de drawdown** sur toute la courbe. Face à R2 annuel, il est de +0,08 point et +10,9 points.
+- **Attentes S1 à S4 confirmées.** Le verdict est inchangé : aucune candidate.
 
 ## Reproduction (Windows 11, Python 3.12)
 
