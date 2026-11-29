@@ -82,4 +82,4 @@ python -m pytest tests/test_memecoin_calibrator_executed_stakes.py tests/test_me
 python -m sentinelle.dmh.memecoin_calibrator mises-executees --sans-calibration --out $env:TEMP\mises-executees.json --trials ""
 ```
 
-La seconde commande rejoue les portefeuilles des trois graines en environ 2 minutes. Sans `--sans-calibration`, elle ajoute les deux calibrations complètes, en environ 18 minutes.
+La seconde commande rejoue les portefeuilles des trois graines en moins d'une minute (42 s mesurées). Elle donne les mêmes chiffres que la publication. Sans `--sans-calibration`, elle ajoute les deux calibrations complètes, en environ 18 minutes.
