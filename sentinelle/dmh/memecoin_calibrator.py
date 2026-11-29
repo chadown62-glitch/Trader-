@@ -534,7 +534,8 @@ def _trade_return_causal(price, liquidity, network, size, policy, entry_drift, c
             sold = remaining * share
             realized += proceeds if by_slice else sold * r
             remaining -= sold
-            events.append((t, why, round(share, 4), round(r, 4), decided_t, round(decided_r, 4)))
+            fill_ratio = proceeds / sold if by_slice else r  # slice: what the sold quantity itself realized
+            events.append((t, why, round(share, 4), round(fill_ratio, 4), decided_t, round(decided_r, 4)))
             pending = None
             if why == "take_profit":
                 pos["stage"] += 1
@@ -951,6 +952,7 @@ class MemecoinCalibrator:
     profile: str = ms.DEFAULT_PROFILE  # session sizing only: the experimental risk profile (iteration 15, report)
     m58_admission: bool = False  # session sizing only: apply the M58 pool filters to synthetic signals (iteration 16, report)
     breaker: bool = False  # session sizing only: loss-streak circuit breaker (iteration 18, report)
+    sale_accounting: str = "position"  # "position" reproduces every recorded version; "slice": the corrected contract (#214)
 
     def __post_init__(self):
         self.grid = self.grid or GRID
@@ -963,6 +965,7 @@ class MemecoinCalibrator:
             raise ValueError(f"règle d'exploration inconnue : {self.exploration}")
         if self.profile not in ms.PROFILES:
             raise ValueError(f"profil inconnu : {self.profile}")
+        _check_sale_accounting(self.sale_accounting, self.execution)
 
     @property
     def _session_sizing(self):
@@ -971,10 +974,11 @@ class MemecoinCalibrator:
     def _replayed(self, paths, policy, legacy=False):
         """(returns, closing steps or None, lot paths or None) of one batch under this calibrator's contract."""
         if self._session_sizing:
-            r, _, steps, lots = lot_paths(paths, policy, legacy=legacy, entry_drift=self.entry_drift, costs=self.costs)
+            r, _, steps, lots = lot_paths(paths, policy, legacy=legacy, entry_drift=self.entry_drift, costs=self.costs,
+                                          sale_accounting=self.sale_accounting)
             return r, steps, lots
         out = replay(paths, policy, legacy=legacy, execution=self.execution, entry_drift=self.entry_drift,
-                     with_steps=self.arrival_gap is not None, costs=self.costs)
+                     with_steps=self.arrival_gap is not None, costs=self.costs, sale_accounting=self.sale_accounting)
         return out[0], (out[2] if self.arrival_gap is not None else None), None
 
     def _portfolio(self, paths, replayed, multiplier, legacy=False):

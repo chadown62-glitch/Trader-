@@ -124,3 +124,44 @@ def test_lot_paths_value_the_remaining_lot_as_one_sale_under_the_slice_accountin
     assert partial and out[0] == pytest.approx(C.trade_return(PRICE, liq, net, 1.5, ms.CALIBRATED, sale_accounting="slice")[0], abs=1e-12)
     _, _, _, legacy = C.lot_paths(paths, ms.CALIBRATED, 1.5)
     assert np.array_equal(np.nan_to_num(legacy.ratio, nan=-9), np.nan_to_num(C.ratios(paths, 1.5), nan=-9))  # défaut inchangé
+
+
+def test_the_reviewers_unsellable_slice_witness_matches_the_session():
+    """Revue de GPT Work sur 6d374b5 : à t3 la tranche de 20 % ne rapporte rien, le lot entier vaut 3,822955391 USD et
+    touche son stop ; la session remplace la tranche par un stop rempli à t4 : 3,758364313 USD (et non 23,72 USD)."""
+    price, net = np.array([1, 1, 2, .5, .4, 3, 3.]), np.array([.1, .1, .1, 1, .1, .1, .1])
+    liq = np.full(len(price), 1e6)
+    sim = _simulator(price, liq, net, 10.0, ms.CALIBRATED)
+    one, events = C.trade_return(price, liq, net, 10.0, ms.CALIBRATED, sale_accounting="slice")
+    vec, _ = C.replay(_one(price, liq, net), ms.CALIBRATED, 10.0, sale_accounting="slice")
+    assert (1 + sim) * 10 == pytest.approx(3.758364313, abs=1e-9)
+    assert (1 + one) * 10 == pytest.approx(3.758364313, abs=1e-9) and (1 + vec[0]) * 10 == pytest.approx(3.758364313, abs=1e-9)
+    assert [(e[0], e[1]) for e in events] == [(4, "stop_loss")]
+
+
+def test_slice_events_report_what_the_sold_quantity_realized():
+    """Revue : les événements scalaires notaient le ratio de la position entière comme ratio d'exécution."""
+    liq, net = np.full(len(PRICE), 50_000.0), np.full(len(PRICE), 20 * C.NETWORK_USD)
+    _, events = C.trade_return(PRICE, liq, net, 1.5, ms.CALIBRATED, sale_accounting="slice")
+    mid = C.mids(_one(PRICE, liq, net), 1.5)[0][0]
+    remaining = 1.0
+    for t, _why, share, ratio, *_ in events:
+        sold = remaining * share
+        assert ratio == pytest.approx(float(C.slice_value(mid[t], liq[t], net[t], sold, 1.5)) / sold, abs=1e-4)
+        remaining -= sold
+    _, legacy = C.trade_return(PRICE, liq, net, 1.5, ms.CALIBRATED)
+    assert [round(e[3], 4) for e in legacy] == [round(float(C.net_ratio(np.array([mid[e[0]]]), np.array([liq[e[0]]]),
+                                                                       np.array([net[e[0]]]), np.array([1.5]))[0]), 4) for e in legacy]
+
+
+def test_the_calibrator_portfolio_carries_the_slice_contract_explicitly():
+    """Revue : le portefeuille à lots simultanés ne propageait pas « slice » ; le contrat corrigé est une option explicite."""
+    paths = C.generate(12, paths_per_strategy=20)
+    default = C.MemecoinCalibrator()
+    assert default.sale_accounting == "position"
+    a, b = default._replayed(paths, ms.CALIBRATED), C.MemecoinCalibrator(sale_accounting="slice")._replayed(paths, ms.CALIBRATED)
+    ref = C.lot_paths(paths, ms.CALIBRATED, sale_accounting="slice")
+    assert np.array_equal(np.nan_to_num(b[0], nan=-9), np.nan_to_num(ref[0], nan=-9))
+    assert np.array_equal(np.nan_to_num(a[0], nan=-9), np.nan_to_num(C.lot_paths(paths, ms.CALIBRATED)[0], nan=-9))
+    with pytest.raises(ValueError):
+        C.MemecoinCalibrator(execution="immediate", arrival_gap=None, sale_accounting="slice")
