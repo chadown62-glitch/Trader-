@@ -113,14 +113,50 @@ Une candidate n'est pas une promotion. Aucune optimisation rétroactive.
 
 **Ce que SM1 ne fait pas** : aucune nouvelle grille, aucun nouvel agent, aucune exécution réelle.
 
-## 4. Source à autoriser par le propriétaire
+## 4. Source privilégiée pour SM1 : Dune (option C), à autoriser par le propriétaire
 
-**Dune, table `dex_solana.trades`.** C'est l'option C de la note `solana-historiques-2026-11-29.md`. C'est la seule source examinée qui donne les échanges signés de tous les DEX Solana, rafraîchis environ toutes les 3 heures ([catalogue](https://docs.dune.com/data-catalog/curated/dex-trades/solana/overview)).
+**Décision du propriétaire du 29 novembre.** L'option C (Dune) devient la source privilégiée de SM1. Les options A et B restent complémentaires. Les conditions ci-dessous ont été vérifiées sur les pages publiques de Dune le 29 novembre. Aucune requête n'a été faite et aucun compte n'a été ouvert.
 
-**Ce qu'elle exige du propriétaire.**
-- Ouvrir le compte et accepter les conditions d'utilisation.
-- Fournir la clé d'API par le formulaire sécurisé de l'environnement, jamais dans la conversation.
-- Décider d'un budget au-delà de l'essai. L'essai donne 2 500 crédits ; ensuite, l'offre gratuite ne permet ni requête ni API ([crédits](https://docs.dune.com/resources/credits-billing/how-credits-work), [facturation API](https://docs.dune.com/api-reference/overview/billing)).
+**Donnée.** La table `dex_solana.trades` donne les échanges de tous les DEX Solana, routes Jupiter comprises, avec l'adresse du signataire (`trader_id`). Elle est rafraîchie environ toutes les 3 heures ([catalogue](https://docs.dune.com/data-catalog/curated/dex-trades/solana/overview), [schéma](https://docs.dune.com/data-catalog/curated/dex-trades/solana/solana-dex-trades)).
+
+### Conditions d'accès
+
+| Point | Condition vérifiée | Source |
+|---|---|---|
+| Compte gratuit | Consultation seule : ni exécution de requête ni API | [crédits](https://docs.dune.com/resources/credits-billing/how-credits-work), [facturation API](https://docs.dune.com/api-reference/overview/billing) |
+| Essai | 2 500 crédits avec les fonctions de l'offre Plus ; durée de 7 ou de 14 jours selon les pages | [crédits](https://docs.dune.com/resources/credits-billing/how-credits-work), [journal des changements](https://docs.dune.com/docs/changelog.md) |
+| Clé d'API | Fournie par le propriétaire dans le formulaire sécurisé de l'environnement, jamais dans la conversation ; injectée par le proxy, jamais lue par l'agent | — |
+| Débit | Offre Plus : 70 requêtes/min pour les écritures et 200/min pour les lectures ; réponse 429 au-delà | [limites](https://docs.dune.com/api-reference/overview/rate-limits) |
+| Conditions d'utilisation | Interdiction de contourner les limites ou les crédits. Les règles propres à l'API figurent dans un avenant séparé, non lu ici. Redistribution et usage commercial des données exportées : **non établis** | [conditions](https://dune.com/terms) |
+
+### Coûts
+
+| Poste | Condition vérifiée | Source |
+|---|---|---|
+| Exécution d'une requête | Facturée selon le calcul réellement consommé, sans prix fixe par requête. Trois moteurs : petit (délai de 2 minutes, 3 exécutions simultanées), moyen, grand (environ 2 fois la capacité du moyen, plus de crédits) | [système de crédits](https://docs.dune.com/learning/how-tos/credit-system), [FAQ tarifs](https://docs.dune.com/learning/how-tos/pricing-faqs) |
+| Export des résultats par l'API | Facturé par Mo, à chaque lecture, même pour un résultat déjà lu : 10 crédits par Mo sur l'offre Analyst, 2 sur l'offre Plus. Une autre page indique 20 crédits par Mo sans offre payante | [facturation API](https://docs.dune.com/api-reference/overview/billing) |
+| Prix en euros d'un crédit et allocation mensuelle de chaque offre | **Non trouvés** ; à lire sur la page des tarifs avant toute décision de budget | [tarifs](https://dune.com/pricing) |
+| Maîtrise de la dépense | Plafond de coût par exécution et plafond mensuel de crédits supplémentaires, réglables par le compte | [système de crédits](https://docs.dune.com/learning/how-tos/credit-system) |
+
+### Couverture historique et limites connues
+
+- **Date de début de `dex_solana.trades` : non publiée.** Le flux distinct « Spot Trades » de Dune annonce un historique Solana depuis le 7 avril 2022 ([flux](https://docs.dune.com/market-data-feeds/spot-trades)). Ce n'est pas la même table. La vraie date de début s'obtient par une requête `MIN(block_date)` par `project`, qui fait partie de la collecte à autoriser.
+- **PumpSwap : couverture non vérifiée.** Raydium, Orca et Jupiter sont cités. L'absence de PumpSwap dans la documentation lue ne prouve pas son exclusion.
+- **Une ligne par segment de route** : il faut dédoublonner par transaction et par signataire.
+- **Ni liquidité par pool ni carnet d'ordres** dans cette table. L'admission au sens de M58 (20 000 $ de liquidité) reste approchée par le volume, ce qui est une limite déclarée.
+- **Le créateur du jeton et le déployeur** ne sont pas dans cette table. Les exclure demandera une autre table ou l'approximation par le comportement décrite en section 3.
+- **Les données Dune sont dérivées** (Spellbook, code ouvert) : un défaut de décodage d'un DEX se propage. On contrôlera par échantillon contre le RPC public, déjà autorisé.
+
+### Ce que le propriétaire décide
+
+- Ouvrir le compte et accepter les conditions d'utilisation, avenant de l'API compris.
+- Choisir entre l'essai seul et une offre payante (Analyst ou Plus), après lecture des tarifs.
+- Fixer un budget maximal de crédits pour SM1.
+- Fournir la clé par le formulaire sécurisé de l'environnement.
+
+**Options A et B : complémentaires.**
+- **A** (journal M58 densifié) constitue dès maintenant une trace prospective datée. Elle servira à contrôler, hors échantillon, ce que SM1 aurait décidé en direct.
+- **B** (bougies GeckoTerminal des pools vus à l'époque) recoupe les prix tirés des échanges Dune.
 
 **Collecte bornée proposée**, préenregistrée avant la première requête :
 1. Une requête de **comptage** seule : le nombre de lignes et la taille estimée par mois pour l'univers défini. Elle sert à dimensionner le budget en crédits avant tout export.

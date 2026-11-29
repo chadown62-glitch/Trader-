@@ -99,6 +99,8 @@ Simulation exclusivement. Aucune promotion. C100 n'est pas démarré.
 
 ## 4. Recommandation
 
+**Décision du propriétaire du 29 novembre.** L'option C (Dune) est la source privilégiée de SM1. Ses conditions d'accès, ses coûts, sa couverture historique et ses limites sont documentés dans `smart-money-2026-11-29.md`, section 4. Les options A et B restent complémentaires. La recommandation initiale ci-dessous est conservée telle quelle.
+
 1. **Option A dès votre accord.** Elle n'ajoute aucune source et commence enfin à constituer un historique daté et sans biais du survivant.
 2. **Option B si vous l'autorisez.** C'est le seul raccourci sans compte ni clé. Il reste limité aux prix et volumes des pools que nous avons vus, ce qui donne une puissance faible.
 3. **Option C seulement si vous acceptez un compte et un budget.** Elle seule permet de tester les pistes qui demandent des échanges signés : acheteurs distincts, portefeuilles, manipulation de volume.
