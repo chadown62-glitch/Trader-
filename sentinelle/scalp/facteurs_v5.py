@@ -97,7 +97,10 @@ def market_equal_weight(closes: pd.DataFrame, start: str, end: str, capital: flo
                         version: str = MARKET_VERSION, stats: dict | None = None) -> pd.Series:
     """Marché équipondéré, clôture à clôture, sans frais (référence descriptive, comme l'achat-conservation publié).
     Version 1.1 : au début de chaque mois, parts égales des cryptos qui ont une clôture la veille, et seulement elles ;
-    une clôture manquante pendant le mois est reportée à la dernière clôture connue (comptée dans « stats »).
+    une clôture manquante pendant le mois est reportée à la dernière clôture connue (comptée dans « stats »). Sans
+    aucune ligne la veille du premier jour (début des données), la décision attend la première clôture observable : les
+    constituants sont ceux qui ont une clôture ce jour-là, le premier jour reste plat ; ces débuts sont comptés
+    (« debuts_sans_veille », réserve de GPT Work sur df6e286).
     Version 1.0 : il fallait en plus une clôture chaque jour du mois, ce qui lisait l'avenir du mois."""
     if version not in MARKET_VERSIONS:
         raise ValueError(f"version du témoin inconnue : {version}")
@@ -106,7 +109,10 @@ def market_equal_weight(closes: pd.DataFrame, start: str, end: str, capital: flo
     value, out = capital, {}
     for _, idx in sorted(days.groupby(months).groups.items()):
         idx = sorted(idx)
-        base = closes.loc[idx[0] - 1] if idx[0] - 1 in closes.index else closes.loc[idx[0]]
+        has_eve = idx[0] - 1 in closes.index
+        base = closes.loc[idx[0] - 1] if has_eve else closes.loc[idx[0]]
+        if not has_eve and stats is not None:
+            stats["debuts_sans_veille"] = stats.get("debuts_sans_veille", 0) + 1
         block = closes.loc[idx]
         if version == "1.0":
             live = [s for s in closes.columns if np.isfinite(base[s]) and block[s].notna().all()]
@@ -200,7 +206,7 @@ def by_regime(equity: pd.Series, market: pd.Series, invested: pd.Series, labels:
 def window_report(opens, closes, start: str, end: str, labels: pd.Series, market_version: str = MARKET_VERSION) -> dict:
     res = run_v5(opens, closes, start, end)
     eq = equity_series(res)
-    mstats = {"marques_reportees": 0}
+    mstats = {"marques_reportees": 0, "debuts_sans_veille": 0}
     mkt = market_equal_weight(closes, start, end, version=market_version, stats=mstats)
     mv, mm = monthly_returns(eq), monthly_returns(mkt)
     inv = holdings_series(res)

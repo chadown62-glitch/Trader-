@@ -90,3 +90,15 @@ def test_v1_1_market_weights_only_read_the_close_before_the_month():
     assert old.tolist() == pytest.approx(new.tolist())  # sans trou, les deux versions coïncident
     with pytest.raises(ValueError):
         F.market_equal_weight(c, "2024-02-01", "2024-02-29", version="9.9")
+
+
+def test_a_month_without_an_eve_waits_for_the_first_observable_close_and_is_counted():
+    """Réserve de GPT Work sur df6e286 : A = [1, 1], B = [1, 2] les 1er et 2 février, aucune veille dans les données."""
+    idx = np.arange(F.day_number("2024-02-01"), F.day_number("2024-02-03"))
+    c = pd.DataFrame({s: np.nan for s in F.SYMBOLS}, index=idx)
+    c["BTCUSDT"], c["ETHUSDT"] = [1.0, 1.0], [1.0, 2.0]
+    stats = {}
+    m = F.market_equal_weight(c, "2024-02-01", "2024-02-02", stats=stats)
+    assert m.tolist() == pytest.approx([30.0, 45.0]) and stats["debuts_sans_veille"] == 1  # premier jour plat
+    c.iloc[0, c.columns.get_loc("ETHUSDT")] = np.nan  # première clôture de B absente : B n'est pas un constituant
+    assert F.market_equal_weight(c, "2024-02-01", "2024-02-02").tolist() == pytest.approx([30.0, 30.0])
