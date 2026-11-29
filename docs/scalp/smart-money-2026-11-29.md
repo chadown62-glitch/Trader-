@@ -113,6 +113,65 @@ Une candidate n'est pas une promotion. Aucune optimisation rétroactive.
 
 **Ce que SM1 ne fait pas** : aucune nouvelle grille, aucun nouvel agent, aucune exécution réelle.
 
+### 3.1 Protocole SM1 figé (29 novembre, soir)
+
+Ce protocole fige tout ce que la section 3 laissait ouvert. Il sera recopié tel quel dans `research/scalp-v1/trials.jsonl`, avec l'empreinte du code, **après** l'autorisation de Dune et **avant** la première requête. Aucune valeur ne sera changée après la première requête.
+
+**Objectif de référence.** Celui du propriétaire du 29 novembre : +1,50 % géométrique net par semaine sur 30 €, drawdown ≤ 10 %. C'est un repère, jamais un critère de choix des paramètres. **Référence de comparaison : R2** (+0,42 % par semaine, drawdown 21 %, univers à la date, 2020 → 2026).
+
+| Paramètre | Valeur figée | Raison |
+|---|---|---|
+| Fenêtre de classement | 30 jours glissants, recalculés chaque jour à 00 h UTC sur les seuls échanges antérieurs | Section 3 |
+| Fenêtre de test | Entrées du 1er au 28 août 2026 ; sorties jusqu'au 31 août 23 h 59 UTC. Un lot encore ouvert reste ouvert, valorisé selon la convention v1.3 de #215 | La période du 1er septembre au 22 novembre reste intacte. Un mois au lieu des trois de l'exemple de la section 3, pour tenir dans l'essai de 2 500 crédits |
+| Données extraites | 2 juillet → 31 août 2026 | 30 jours de classement avant le premier jour de test |
+| Jetons | Mint différent de SOL/WSOL (`So11111111111111111111111111111111111111112`) et de l'USDC (`EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v`). Échanges contre SOL/WSOL ou USDC seulement | Prix lisible en USD |
+| Univers à la date | Volume ≥ 50 000 USD sur les 24 h précédant le signal ; premier échange observé au moins 1 h avant | Approximation déclarée de l'admission M58 : la liquidité n'est pas dans la table |
+| Cycle de portefeuille | Par portefeuille et par jeton, un cycle va du premier achat au moment où la quantité vendue cumulée atteint la quantité achetée. Rendement du cycle = USD reçus / USD payés − 1, moins 2 × 1,3 % de coûts estimés | Coûts du simulateur : 0,3 % de frais du DEX et 1 % d'impact par échange |
+| Qualification | ≥ 5 cycles clôturés sur 30 jours ; rendement médian > 0 ; gain total > 0 ; meilleur cycle < 50 % du gain total | Section 3 |
+| Exclusions | Plus de 200 échanges par jour en moyenne sur 30 jours (robot) ; achat dans la première minute d'un jeton puis vente de plus de 50 % dans les 10 minutes (créateur ou sniper) ; revente dans les 30 s à des suiveurs | Fixées a priori |
+| Montant minimal par échange | 50 USD pour le meneur | Écarte la poussière, réduit l'export |
+| Signaux | V1 : premier achat d'un jeton admissible par un portefeuille qualifié. V2 : au moins 2 portefeuilles qualifiés distincts sur le même jeton en 10 minutes | Deux variantes seulement |
+| Latence | L = 60 s ; sensibilités déclarées à 15 s et 300 s, jamais optimisées | Section 3 |
+| Prix d'exécution | Prix USD du premier échange du jeton (tout signataire) au moins L après l'événement | Aucun prix inventé ; sans échange dans les 15 minutes, signal non exécutable et compté comme tel |
+| Sortie | Première des trois : vente par le meneur d'au moins la moitié de son lot (exécution au premier échange après L) ; stop à −20 % (premier échange à ≤ 0,8 × l'entrée) ; 72 h | Sortie unique |
+| Coûts | Comptabilité *slice* de #214, réexamen favorable de GPT Work le 29 novembre : 0,3 % de frais du DEX, 1 % d'impact et 0,002 USD de réseau par échange ; stress à coûts doublés | Simulateur |
+| Témoin | Pour chaque signal, l'achat du même jeton le plus proche dans le temps, à 10 minutes au plus, par un portefeuille non qualifié de 50 à 5 000 USD ; mêmes règles d'exécution et de sortie | Apport marginal de la sélection |
+| Portefeuille | 30 €, une position à la fois, 80 % engagés, plancher de 10 €, change EUR/USD du jour | Comme #215 |
+| Jugement | Permutation des signes par grappes jeton × semaine ISO, B = 5 000, graine 20261129 ; Holm sur 4 tests (V1, V2, V1 − témoin, V2 − témoin) | Section 3 |
+| Puissance | Moins de 30 signaux exécutables pour une variante : la variante est déclarée « non concluante », ni rejetée ni retenue | Fixé avant tout comptage |
+
+**Requêtes Dune, rédigées et non exécutées.** Les noms de colonnes viennent du [schéma publié](https://docs.dune.com/data-catalog/curated/dex-trades/solana/solana-dex-trades). Ils seront vérifiés à l'ouverture du compte, sans lire aucune donnée.
+
+1. **Q0, dimensionnement** (export de moins de 1 Mo) : nombre de lignes, de transactions et de signataires par mois et par `project`, sur la fenêtre extraite.
+   ```sql
+   SELECT block_month, project, COUNT(*) AS lignes, COUNT(DISTINCT tx_id) AS transactions,
+          COUNT(DISTINCT trader_id) AS signataires, SUM(amount_usd) AS volume_usd
+   FROM dex_solana.trades
+   WHERE block_time >= TIMESTAMP '2026-07-02 00:00:00' AND block_time < TIMESTAMP '2026-09-01 00:00:00'
+   GROUP BY 1, 2
+   ```
+2. **Q1, qualification** (calculée dans Dune) : cycles par portefeuille et par jeton, puis table des couples portefeuille × jour qualifiés. Seuls les couples qualifiés sont exportés.
+3. **Q2, signaux et témoins** (calculée dans Dune) : une ligne par signal V1 ou V2 et par témoin. Elle porte l'heure, le prix d'entrée à L, l'heure et le prix de chaque sortie possible (vente du meneur, stop, 72 h), et les sensibilités à 15 s et à 300 s. Aucun échange brut n'est exporté.
+4. **Q3, contrôle** : 100 transactions tirées au hasard parmi les signaux. Elles sont recoupées par le RPC public déjà autorisé (`getTransaction`), qui vérifie le signataire, le jeton et le montant.
+
+Le portefeuille de 30 €, les tests et le témoin sont calculés hors de Dune, sur les exports de Q2. Les empreintes SHA-256 de chaque export sont conservées.
+
+**Budget et arrêts**, fixés avant la première requête :
+- plafond de coût par exécution réglé dans le compte, à 400 crédits ;
+- arrêt et rapport au propriétaire dès que Q0 indique qu'une seule requête dépasserait ce plafond, ou que le total dépasserait 2 000 crédits sur les 2 500 de l'essai ;
+- export total ≤ 25 Mo.
+
+**Si le budget ne suffit pas**, la fenêtre de test n'est pas raccourcie après coup. Le propriétaire décide : soit une offre payante, soit l'abandon de SM1.
+
+**Rapport.** Il donnera :
+- l'avantage net mesuré par transaction et sur le capital total ;
+- l'intervalle de confiance et la p de Holm ;
+- la faisabilité à 30 € : plancher de 10 €, une position, frais fixes ;
+- le drawdown ;
+- les coûts payés ;
+- l'apport marginal sur le témoin ;
+- la distance à +1,50 % par semaine et l'écart à R2.
+
 ## 4. Source privilégiée pour SM1 : Dune (option C), à autoriser par le propriétaire
 
 **Décision du propriétaire du 29 novembre.** L'option C (Dune) devient la source privilégiée de SM1. Les options A et B restent complémentaires. Les conditions ci-dessous ont été vérifiées sur les pages publiques de Dune le 29 novembre. Aucune requête n'a été faite et aucun compte n'a été ouvert.
