@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+from collections import deque
 from typing import Callable
 
 import pandas as pd
@@ -46,6 +47,8 @@ class MarketHub:
         self.candle_handlers: list[CandleHandler] = []
         self._minute: dict[str, tuple[int, float, float]] = {}
         self._series: dict[tuple[str, str], pd.DataFrame] = {}
+        self._vision_minutes: dict[str, deque] = {}
+        self._vision_native: dict[tuple[str, str], deque] = {}
         self._tracked: dict[str, set[str]] = {}  # timeframe -> paires
         self._ui_cache: dict[tuple, tuple[float, list]] = {}
         self.status = {"ok": False, "last_ok": None, "errors": 0, "last_error": None, "source": source.name}
@@ -63,6 +66,8 @@ class MarketHub:
 
     def set_watch(self, symbols) -> None:
         self.watch = {s for s in symbols if s in self.markets} if self.markets else set(symbols)
+        for symbol in self._vision_minutes.keys() - self.watch:
+            del self._vision_minutes[symbol]
 
     # -- prix -------------------------------------------------------------
     def price(self, symbol: str) -> float | None:
@@ -137,6 +142,15 @@ class MarketHub:
                 # la nouvelle minute a commencé après le relevé précédent
                 hi = max(hi, H)
                 lo = min(lo, L)
+        # The existing poll already carries the previous closed minute. Keep its
+        # first receipt only; never manufacture a close from intraminute ticks.
+        if len(rows) >= 2:
+            previous = rows[-2]
+            if (len(previous) >= 6 and isinstance(previous[0], (int, float))
+                    and previous[0] + 60_000 <= now_ms):
+                history = self._vision_minutes.setdefault(symbol, deque(maxlen=2400))
+                if not history or previous[0] > history[-1][0]:
+                    history.append((*previous[:6], now_ms))
         self._minute[symbol] = (minute_ts, H, L)
         o = prev_price if prev_price else close
         hi = max(hi, o, close)
@@ -164,9 +178,20 @@ class MarketHub:
 
     def untrack(self, symbol: str, timeframe: str) -> None:
         self._tracked.get(timeframe, set()).discard(symbol)
+        self._vision_native.pop((symbol, timeframe), None)
 
     def series(self, symbol: str, timeframe: str) -> pd.DataFrame:
         return self._series.get((symbol, timeframe), to_frame([]))
+
+    def vision_sources(self, symbol: str) -> dict:
+        """In-memory data only. Do not subscribe, fetch, or fill holes for C040."""
+        columns = ["ts", "open", "high", "low", "close", "volume", "available_ms"]
+        sources = {tf: pd.DataFrame(rows, columns=columns)
+                   for (sym, tf), rows in self._vision_native.items() if sym == symbol}
+        minutes = self._vision_minutes.get(symbol)
+        if minutes and ("1m" not in sources or sources["1m"].empty):
+            sources["1m"] = pd.DataFrame(minutes, columns=columns)
+        return sources
 
     def _check_closes(self) -> None:
         now = self.source.now_ms()
@@ -190,6 +215,10 @@ class MarketHub:
                 closed = [r for r in rows if r[0] + step <= now and r[0] > last]
                 if not closed:
                     continue
+                # Keep raw observations before clean_frame repairs highs, lows or volume.
+                received = self.source.now_ms()
+                history = self._vision_native.setdefault((symbol, tf), deque(maxlen=2400))
+                history.extend((*row[:6], received) for row in closed if len(row) >= 6)
                 new = to_frame(closed)
                 merged = new if df is None or df.empty else pd.concat([df, new], ignore_index=True)
                 merged, _ = clean_frame(merged)
