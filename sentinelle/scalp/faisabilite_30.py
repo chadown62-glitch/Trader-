@@ -208,6 +208,13 @@ def curve_stats(eq: pd.Series, capital: float) -> dict:
             "ecart_au_palier_points": float((geo - TARGET_WEEK) * 100), "drawdown_conforme": bool(dd <= TARGET_DD)}
 
 
+def rate(fx: pd.Series, d: int) -> float:
+    """Dernière clôture EURUSDT connue au jour d ; avant la cotation de la paire (janvier 2020), la première clôture
+    publiée (écart de quelques jours, déclaré)."""
+    known = fx.loc[:d]
+    return float(known.iloc[-1]) if len(known) else float(fx.iloc[0])
+
+
 def to_time(days) -> pd.DatetimeIndex:
     return pd.to_datetime(np.asarray(days, dtype="int64") * DAY_MS + DAY_MS - 1, unit="ms")
 
@@ -231,7 +238,7 @@ def replay_r2(plan: R2Plan, tables, members, fx: pd.Series, markets, scenario: d
     if not in_eur:
         fx = pd.Series(1.0, index=fx.index)
     years = pd.to_datetime(plan.days * DAY_MS, unit="ms").year.to_numpy()
-    fx_at = lambda d: float(fx.loc[:d].iloc[-1])  # noqa: E731  (clôture du jour d, connue à sa clôture)
+    fx_at = lambda d: rate(fx, d)  # noqa: E731  (clôture du jour d, connue à sa clôture)
     floor = (lambda d: FLOOR_EUR * fx_at(d - 1)) if scenario["floor"] else None
     book = Book(capital_eur * fx_at(plan.days[0] - 1) * (1 - FX_FEE), markets, lots=scenario["lots"], floor=floor)
     etf_cost = actifs.SIDE_COST * cost_scale
@@ -315,16 +322,16 @@ def replay_rapide(cands, take, start_ms: int, end_ms: int, fx: pd.Series, capita
     from . import desk
 
     d0 = start_ms // DAY_MS
-    capital = capital_eur * float(fx.loc[:d0 - 1].iloc[-1]) * (1 - FX_FEE)
+    capital = capital_eur * rate(fx, d0 - 1) * (1 - FX_FEE)
     res = desk.run(cands, take, start_ms, end_ms, profile or desk.Profile(), capital)
     curve = sorted(res["curve"])
     days = np.array([t // DAY_MS for t, _ in curve])
-    eur = [v / float(fx.loc[:dd - 1].iloc[-1]) for (_, v), dd in zip(curve, days)]  # change de la veille
+    eur = [v / rate(fx, dd - 1) for (_, v), dd in zip(curve, days)]  # change de la veille
     idx = pd.to_datetime([t for t, _ in curve], unit="ms")
     eq = pd.Series(eur, index=idx)
     eq = eq[~eq.index.duplicated(keep="last")]
     end_day = end_ms // DAY_MS - 1
-    eq.loc[to_time([end_day])[0]] = float(res["final_equity"]) / float(fx.loc[:end_day].iloc[-1])  # clôture du dernier jour
+    eq.loc[to_time([end_day])[0]] = float(res["final_equity"]) / rate(fx, end_day)  # clôture du dernier jour
     eq = eq.sort_index()
     eq.iloc[-1] *= 1 - FX_FEE
     notionals = [p["notional"] for p in res["trades"]]

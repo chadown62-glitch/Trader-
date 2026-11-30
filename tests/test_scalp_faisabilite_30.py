@@ -154,3 +154,8 @@ def test_the_published_market_rules_are_read_without_network():
     markets, src = F.load_markets()
     assert markets["BTCUSDT"].min_notional == 5.0 and markets["BTCUSDT"].step > 0 and src["paires"] == 42
     assert src["sha256"] and src["releve_utc"].startswith("2026-11-24")
+
+
+def test_before_the_pair_is_listed_the_first_published_close_is_used():
+    fx = pd.Series([1.12, 1.13], index=[18_265, 18_266])
+    assert F.rate(fx, 18_263) == 1.12 and F.rate(fx, 18_266) == 1.13 and F.rate(fx, 18_300) == 1.13
