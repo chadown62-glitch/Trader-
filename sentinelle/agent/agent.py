@@ -33,6 +33,7 @@ from ..config import timeframe_minutes, timeframe_ms
 from ..execution.base import OrderError
 from ..execution.positions import PositionManager
 from ..risk.manager import RiskManager
+from ..scalp.c040 import observe as observe_timeframes
 from ..safety import forbid, require_paper_broker
 from ..services.common import SPECIALISTS
 from ..storage.db import Database, dumps, loads
@@ -69,6 +70,7 @@ class TradingAgent:
         price_check_fn: Callable[[str, float, float], str | None] | None = None,
         shield_fn: Callable[[str, float], str | None] | None = None,
         context_fn: Callable[[str], dict] | None = None,
+        vision_sources: Callable[[str], dict] | None = None,
         shadow_fn: Callable[[dict], None] | None = None,
         entry_gate=None,
         bus=None,
@@ -94,6 +96,7 @@ class TradingAgent:
         self.price_check_fn = price_check_fn
         self.shield_fn = shield_fn
         self.context_fn = context_fn
+        self.vision_sources = vision_sources
         self.shadow_fn = shadow_fn  # optional preregistered observer; never supplies a trading decision
         if entry_gate is not None and mode != 'backtest':
             raise ValueError('Contrefactual gates are restricted to isolated backtests')
@@ -184,6 +187,16 @@ class TradingAgent:
             "trend_200d": num("trend_200d"),
             "signals": [STRATEGIES[n].label for n in names],
         }
+
+        if self.vision_sources is not None:
+            try:
+                view = observe_timeframes(symbol, self.vision_sources(symbol), int(self.clock() * 1000),
+                                          bar_close_ms=int(row["ts"]) + self.tf_ms)
+            except (KeyError, ValueError, TypeError, ArithmeticError):
+                log.exception("Observation C040 indisponible pour %s", symbol)
+                view = {"capability": "C040", "symbol": symbol, "summary": {
+                    "financial_use": False, "states": ["insufficient_data"], "abstention_reasons": ["invalid_source"]}}
+            self.last_scan[symbol]["c040"] = view
 
     # -- gestion des positions ouvertes ------------------------------------------------
     def _manage_positions(self, symbol: str, feat: pd.DataFrame, i: int, bar_close_ms: int) -> None:
@@ -364,6 +377,9 @@ class TradingAgent:
             if self.mode == "backtest":
                 return
             specialist, label = SPECIALISTS[stage]
+            scan = self.last_scan.get(symbol, {})
+            if stage in ("regime", "alpha") and scan.get("ts") == bar_ts + self.tf_ms and "c040" in scan:
+                metrics["c040"] = scan["c040"] if stage == "regime" else scan["c040"]["summary"]
             self._journal(symbol, "specialist", f"{label} · {verdict} · {detail}", {
                 "stage": stage, "specialist": specialist, "verdict": verdict,
                 "strategy": strategy, "bar_ts": bar_ts, "timeframe": self.timeframe, **metrics,
