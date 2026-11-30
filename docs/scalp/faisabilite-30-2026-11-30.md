@@ -53,7 +53,7 @@ Cette étude est **une mesure, pas une hypothèse**. Les règles des témoins ne
 | 100 € | 434 | 8 | +0,087 % | 15,7 % | 109,68 € |
 | 1 000 € | 437 | 0 | +0,078 % | 15,9 % | 1 086,30 € |
 
-- **Le plafond de 30 % par position** vaut 9,94 USDC à 30 €. Le pupitre refuse tout ordre sous 10 : le premier ordre devient possible à partir d'environ 34 €.
+- **Le plafond de 30 % par position** vaut 9,94 USDC à 30 €. Le pupitre refuse tout ordre sous 10. Le plafond atteint 10 USDC à partir de 30.19 € (33,33 USDC) : le compte de 30 € est juste sous ce seuil. Au-delà, l'ordre dimensionné au risque (0,5 % du capital divisé par la distance au stop) reste souvent sous 10 : 230 transactions sur 437 à 50 €.
 - **Le change pèse autant que la stratégie.** Publié en dollars, R2 rapide fait +0,129 % par semaine avec 8,9 % de drawdown. En euros, à 1 000 €, il fait +0,078 % avec **15,9 %** de drawdown, parce que le dollar a perdu sur l'euro pendant la fenêtre.
 
 ## 3. R2 annuel (#145) : la moitié des achats bloqués par le plancher de 10 €
