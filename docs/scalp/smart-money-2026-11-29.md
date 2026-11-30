@@ -204,6 +204,23 @@ Ces règles complètent la section 3.1 et sont figées avec elle. Elles seront r
 | **Coûts à la taille réellement négociée** | Ils sont calculés transaction par transaction, à la mise réelle convertie en USD au change de la veille ; ils ne sont pas ramenés à la mise de référence de 1,50 USD (limite de #214). Frais du DEX : 0,3 % par échange (`memecoin_simulator.DEX_FEE`, hypothèse de scénario). Impact : 1 % par échange, plancher du modèle `memecoin_simulator.value`. La liquidité du pool, qui fixerait l'impact au-delà de ce plancher, n'est pas dans la table : c'est une limite déclarée. Réseau : 0,002 USD par échange, valeur nominale du calibrateur (#214). À 12 €, l'aller-retour coûte donc environ 2,63 %. Stress : tous ces coûts doublés. |
 | **Rôles** | Les options restent séparées : A est une source prospective distincte, B un contrôle de prix ; aucun de ces choix ne déclenche C100. GPT Work garde l'évaluation sur le capital total ; Claude, le signal et le dossier de provenance. |
 
+### 3.3 Décodeur et témoins codés avant toute collecte (30 novembre)
+
+La revue de GPT Work sur #216 demandait que les tests du décodeur soient exécutés avant la collecte. C'est fait, sans aucune donnée ni connexion : `sentinelle/scalp/sm1_decodeur.py` et `tests/test_scalp_sm1_decodeur.py`.
+
+| Règle de la section 3.2 | Test |
+|---|---|
+| Témoin 1 : 100 USDC → WSOL → jeton donne une dépense de 100 USD, et non les 200 USD de la somme naïve | `test_witness_1_…` |
+| Témoin 2 : trois segments, 100 USDC → 99,7 USD de WSOL → 99,4 USD de jeton, soit une dépense de 100 USD et 0,6 USD de frais rapprochés ; 0,3 USD déclarés font sortir la transaction | `test_witness_2_…` |
+| Vente par une route, routes parallèles au prix moyen pondéré, regroupement par (`tx_id`, `trader_id`) | trois tests |
+| Exclusions comptées : aller-retour interne, achat puis revente dans la même transaction, jeton contre jeton, cotation seule, prix absent | `test_excluded_…` |
+| Témoin : achat non qualifié le plus proche à 10 minutes au plus, de 50 à 5 000 USD ; à égalité, montant le plus proche puis `tx_id` le plus petit | `test_the_witness_…` |
+| Coûts à la taille négociée : environ 2,63 % pour un aller-retour à 12 € et 1,10 USD/€, le double sous stress | `test_costs_…` |
+
+**Précision ajoutée au rapprochement des frais.** L'écart est rapporté au plus grand des deux montants, l'écart implicite et la somme des frais déclarés, avec un minimum de 0,01 USD. Au-delà de 2 %, la transaction est exclue et publiée.
+
+**Sans changement.** Ni le protocole, ni les seuils, ni les requêtes ne changent. Le préenregistrement de SM1, avec l'empreinte de ce code, ne sera inscrit qu'après l'autorisation de Dune par le propriétaire, avant la première requête. SM1 occupera la seconde et dernière hypothèse du budget, sous réserve de la confirmation du registre par GPT Work (#219).
+
 ## 4. Source privilégiée pour SM1 : Dune (option C), à autoriser par le propriétaire
 
 **Décision du propriétaire du 29 novembre.** L'option C (Dune) devient la source privilégiée de SM1. Les options A et B restent complémentaires. Les conditions ci-dessous ont été vérifiées sur les pages publiques de Dune le 29 novembre. Aucune requête n'a été faite et aucun compte n'a été ouvert.
