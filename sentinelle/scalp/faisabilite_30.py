@@ -170,7 +170,7 @@ class Book:
 
     def sellable_dust_value(self, prices) -> float:
         """Valeur des reliquats qui respectent le pas et le minimum de la plateforme (version 1.1)."""
-        return sum(self._sellable(s, u, prices[s]) * prices[s] for s, u in self.dust.items())
+        return sum(self._sellable(s, u, prices[s]) * prices[s] for s, u in self.dust.items() if np.isfinite(prices[s]))
 
     def sell_orphans(self, prices, side_cost: float) -> None:
         """Version 1.1 : un reliquat redevenu vendable est vendu ; ce qui reste sous le pas demeure un reliquat."""

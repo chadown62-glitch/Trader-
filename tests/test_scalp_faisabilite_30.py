@@ -188,3 +188,11 @@ def test_v1_1_the_1_0_replay_keeps_its_published_counters(monkeypatch):
     old = F.replay_r2(plan, (opens, closes, lows), None, fx, markets, F.SCENARIOS["S1 règles de la plateforme"], capital_eur=12.0)
     assert "reliquats_revendus" not in old["ordres"]
     assert set(old["ordres"]) <= set(new["ordres"]) and old["evenements"] == new["evenements"]
+
+
+def test_v1_1_a_delisted_dust_without_price_is_worth_nothing_not_nan():
+    book = F.Book(0.0, {"XUSDT": F.Market(step=1.0, min_qty=1.0, min_notional=5.0)}, lots=True)
+    book.dust["XUSDT"] = 10.0
+    assert book.sellable_dust_value(pd.Series({"XUSDT": np.nan})) == 0.0
+    book.sell_orphans(pd.Series({"XUSDT": np.nan}), 0.001)
+    assert book.dust["XUSDT"] == 10.0 and book.cash == 0.0
