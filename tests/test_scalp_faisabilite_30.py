@@ -159,3 +159,32 @@ def test_the_published_market_rules_are_read_without_network():
 def test_before_the_pair_is_listed_the_first_published_close_is_used():
     fx = pd.Series([1.12, 1.13], index=[18_265, 18_266])
     assert F.rate(fx, 18_263) == 1.12 and F.rate(fx, 18_266) == 1.13 and F.rate(fx, 18_300) == 1.13
+
+
+# -- version 1.1 : reliquats revendus dès qu'ils respectent le minimum ---------------------------------------------------
+def test_v1_1_an_orphan_balance_is_sold_as_soon_as_it_meets_the_minimum():
+    m = {"EOSUSDT": F.Market(step=0.1, min_qty=0.1, min_notional=5.0)}
+    book = F.Book(0.0, m, lots=True)
+    book.dust["EOSUSDT"] = 1.2985  # reliquat de la revue : 4,54 USDT à 3,4967
+    assert book.sellable_dust_value(pd.Series({"EOSUSDT": 3.4967})) == 0.0
+    book.sell_orphans(pd.Series({"EOSUSDT": 3.4967}), 0.001)
+    assert book.dust["EOSUSDT"] == pytest.approx(1.2985) and book.cash == 0.0
+    assert book.sellable_dust_value(pd.Series({"EOSUSDT": 4.2})) == pytest.approx(1.2 * 4.2)
+    book.sell_orphans(pd.Series({"EOSUSDT": 4.2}), 0.001)  # 1,2 au pas de 0,1 : 5,04 USDT ≥ 5
+    assert book.cash == pytest.approx(1.2 * 4.2 * 0.999) and book.dust["EOSUSDT"] == pytest.approx(0.0985)
+    assert book.n["reliquats_revendus"] == 1
+
+
+def test_v1_1_the_1_0_replay_keeps_its_published_counters(monkeypatch):
+    opens, closes, lows = _tables()
+    cfg = {"universe": "t", "rules": RULES, "mix": 1.0, "brake": None}
+    days = opens.index[60:]
+    years = sorted(set(pd.to_datetime(days.to_numpy() * DAY, unit="ms").year))
+    plan = _plan(opens, [cfg], {y: 0 for y in years})
+    fx = pd.Series(1.0, index=pd.RangeIndex(17_000, 19_000))
+    markets = {s: F.Market(step=0.01, min_qty=0.01, min_notional=5.0) for s in opens.columns}
+    new = F.replay_r2(plan, (opens, closes, lows), None, fx, markets, F.SCENARIOS["S1 règles de la plateforme"], capital_eur=12.0)
+    monkeypatch.setattr(F, "VERSION", "1.0")
+    old = F.replay_r2(plan, (opens, closes, lows), None, fx, markets, F.SCENARIOS["S1 règles de la plateforme"], capital_eur=12.0)
+    assert "reliquats_revendus" not in old["ordres"]
+    assert set(old["ordres"]) <= set(new["ordres"]) and old["evenements"] == new["evenements"]

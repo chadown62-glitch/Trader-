@@ -52,6 +52,10 @@ CAPITALS_EUR = (30.0, 50.0, 100.0, 1000.0)  # descriptif : aucun n'est choisi d'
 RULES_FILE = Path(__file__).resolve().parents[2] / "research" / "scalp-v1" / "faisabilite-petit-capital-v1.json"
 TARGET_WEEK, TARGET_DD = 0.015, 0.10
 R2_RAPIDE_START, R2_RAPIDE_END = "2024-09-02", "2026-08-31"
+# Version 1.1 (défaut déclaré après le calcul v1.0, préenregistrée) : un reliquat invendable est revendu à l'ouverture dès
+# qu'il respecte le pas et le minimum de la plateforme, et seuls les reliquats vendables à la clôture comptent dans la
+# valeur. En v1.0, un reliquat restait gelé et hors de la valeur jusqu'au rachat du même actif. --version 1.0 la rejoue.
+VERSIONS, VERSION = ("1.0", "1.1"), "1.1"
 SCENARIOS = {
     "S0 sans contrainte": {"lots": False, "floor": False, "etf": "fractionnable"},
     "S1 règles de la plateforme": {"lots": True, "floor": False, "etf": "fractionnable"},
@@ -158,6 +162,30 @@ class Book:
 
     def dust_value(self, prices) -> float:
         return sum(u * prices[s] for s, u in self.dust.items() if np.isfinite(prices[s]))
+
+    def _sellable(self, s: str, qty: float, price: float) -> float:
+        m = self._market(s) or Market()
+        q = floor_to(qty, m.step)
+        return q if np.isfinite(price) and q > 0 and q * price >= m.min_notional and q >= m.min_qty else 0.0
+
+    def sellable_dust_value(self, prices) -> float:
+        """Valeur des reliquats qui respectent le pas et le minimum de la plateforme (version 1.1)."""
+        return sum(self._sellable(s, u, prices[s]) * prices[s] for s, u in self.dust.items())
+
+    def sell_orphans(self, prices, side_cost: float) -> None:
+        """Version 1.1 : un reliquat redevenu vendable est vendu ; ce qui reste sous le pas demeure un reliquat."""
+        for s, u in list(self.dust.items()):
+            q = self._sellable(s, u, prices[s])
+            if q <= 0:
+                continue
+            self.cash += q * prices[s] * (1 - side_cost)
+            self.fees += q * prices[s] * side_cost
+            self.n["reliquats_revendus"] = self.n.get("reliquats_revendus", 0) + 1
+            left = u - q
+            if left > 1e-15:
+                self.dust[s] = left
+            else:
+                del self.dust[s]
 
 
 def core_day(book: Book, d: int, rules: core.CoreRules, rank, vol, opens, closes, lows) -> None:
@@ -300,10 +328,13 @@ def replay_r2(plan: R2Plan, tables, members, fx: pd.Series, markets, scenario: d
             sold, etf_sold = {}, 0.0
             events["fins_de_frein"] += 1
         exposure_now = e
+        if VERSION != "1.0" and scenario["lots"]:
+            book.sell_orphans(opens.loc[d], side_cost)
         core_day(book, d, rules, rank, vol, opens, closes, lows)
         etf *= 1 + float(plan.rg.get(d, 0.0))
         fx_d = fx_at(d)
-        marks.append((book.value(closes.loc[d]) + reserve + idle + etf) / fx_d)
+        sellable_dust = book.sellable_dust_value(closes.loc[d]) if VERSION != "1.0" and scenario["lots"] else 0.0
+        marks.append((book.value(closes.loc[d]) + reserve + idle + etf + sellable_dust) / fx_d)
         dust_marks.append(book.dust_value(closes.loc[d]) / fx_d)
     eq = pd.Series(marks, index=to_time(plan.days))
     eq.iloc[-1] *= 1 - FX_FEE  # retour en euros
@@ -409,18 +440,22 @@ def label(cfg) -> str:
 
 
 def main(argv=None):
+    global VERSION
     ap = argparse.ArgumentParser(description="Faisabilité du moteur à 30 € (R2 rapide et R2 annuel, ordre par ordre ; simulation)")
     ap.add_argument("--cache", default="data/scalp-cache", help="archives journalières (R2 annuel, EURUSDT)")
     ap.add_argument("--rapide-cache", default="data/scalp-cache", help="cache du moteur rapide (R2 rapide)")
     ap.add_argument("--out", default="research/scalp-v1/faisabilite-30-v1.json")
     ap.add_argument("--trials", default="research/scalp-v1/trials.jsonl")
+    ap.add_argument("--version", choices=VERSIONS, default=VERSION)
     args = ap.parse_args(argv)
+    VERSION = args.version  # lu par replay_r2 ; la 1.0 rejoue le calcul publié
     t0 = time.time()
     markets, rules_src = load_markets()
     with httpx.Client(timeout=120, follow_redirects=True, headers={"User-Agent": "sentinelle-simulation"}) as client:
         fx, fx_src = fx_series(args.cache, client)
         plan, tables, members, published, check = r2_plan(args.cache, client)
     out = {"schema": "scalp-faisabilite-30-v1", "status": "mesure préenregistrée ; règles des témoins inchangées ; simulation exclusive ; aucune promotion",
+           "version": VERSION,
            "regles_de_marche": rules_src, "change": fx_src, "plancher_projet_eur": FLOOR_EUR, "conversion_eur_usdt": FX_FEE}
     # R2 annuel
     r2 = {"reglages": {y: label(plan.configs[k]) for y, k in sorted(plan.config_by_year.items())}, "controle_publication": check,
@@ -444,6 +479,12 @@ def main(argv=None):
     out["cash"] = {"capital_final_eur": CAPITAL_EUR, "geometrique_hebdomadaire": 0.0, "drawdown_max": 0.0,
                    "ecart_au_palier_points": -TARGET_WEEK * 100}
     out["seconds"] = round(time.time() - t0)
+    previous = json.loads(Path(args.out).read_text(encoding="utf-8")) if Path(args.out).exists() else None
+    archives = dict(previous.get("archives", {})) if previous else {}
+    if previous and previous.get("version", "1.0") != VERSION:  # l'autre version, conservée en entier
+        archives[previous.get("version", "1.0")] = {k: v for k, v in previous.items() if k != "archives"}
+    if archives:
+        out["archives"] = archives
     Path(args.out).write_text(json.dumps(out, ensure_ascii=False, default=float) + "\n", encoding="utf-8")
     pick = lambda st: {k: st[k] for k in ("capital_final_eur", "geometrique_hebdomadaire", "drawdown_max")}  # noqa: E731
     summary = {"r2_annuel_publie": pick(r2["publie_courbe_multipliee"]),
@@ -453,7 +494,8 @@ def main(argv=None):
     print(json.dumps(summary, ensure_ascii=False, default=float))
     if args.trials:
         with open(args.trials, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "engine": "faisabilite-30-v1", "kind": "result",
+            engine = "faisabilite-30-v1" if VERSION == "1.0" else f"faisabilite-30-v{VERSION}"
+            fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "engine": engine, "kind": "result",
                                  **summary}, ensure_ascii=False, default=float) + "\n")
     return out
 
