@@ -160,13 +160,25 @@ class MetaModel:
             return members[0].predict_proba(X)[:, 1]
         return np.mean([m.predict_proba(X)[:, 1] for m in members], axis=0)
 
-    def fit_calibration(self, p_raw: np.ndarray, y: np.ndarray) -> None:
+    def fit_calibration(self, p_raw: np.ndarray, y: np.ndarray, guard: bool = False) -> tuple[float, float]:
+        """Calibration de Platt ; renvoie la pente et l'ordonnée ajustées.
+
+        `guard` (calibration « stable ») : une pente nulle ou négative signifie que le modèle ne classait pas mieux
+        que le hasard sur ces données hors échantillon ; ses probabilités sont alors ramenées au taux de base au
+        lieu d'inverser son classement. Sans `guard`, comportement historique (une pente négative est appliquée).
+        """
         if len(np.unique(y)) < 2 or len(y) < 30:
             self.calib = (1.0, 0.0)
-            return
+            return self.calib
         lr = LogisticRegression(C=1.0)
         lr.fit(_logit(p_raw).reshape(-1, 1), y)
-        self.calib = (float(lr.coef_[0][0]), float(lr.intercept_[0]))
+        fitted = (float(lr.coef_[0][0]), float(lr.intercept_[0]))
+        if guard and fitted[0] <= 0:
+            rate = float(np.clip(np.mean(y), 1e-4, 1 - 1e-4))
+            self.calib = (0.0, float(np.log(rate / (1 - rate))))
+        else:
+            self.calib = fitted
+        return fitted
 
     def calibrate(self, p_raw: np.ndarray) -> np.ndarray:
         a, b = self.calib

@@ -85,6 +85,9 @@ def build_dataset(
     return cand, feats
 
 
+CALIBRATION_MODES = ("platt", "stable")  # « platt » : historique, par défaut ; « stable » : option à valider (registre, C082)
+
+
 def _r(x: float) -> str:
     """Résultat en R au format français (+0,189)."""
     return f"{x:+.3f}".replace(".", ",").replace("-", "−")
@@ -168,6 +171,7 @@ def train_walk_forward(
     rules_fallback: bool = True,
     recipe: str = DEFAULT_RECIPE,
     half_life_days: float | None = None,
+    calibration_mode: str = "platt",
     with_importance: bool = True,
 ) -> TrainResult:
     t_start = time.time()
@@ -181,6 +185,8 @@ def train_walk_forward(
 
     if not 0 < holdout_frac < 1 or n_folds < 1:
         raise ValueError("Découpage chronologique invalide")
+    if calibration_mode not in CALIBRATION_MODES:
+        raise ValueError(f"Calibration inconnue : {calibration_mode}")
     if cand.empty:
         return TrainResult(False, "données insuffisantes", ["Aucun candidat."])
     decisions = pd.to_numeric(cand["decision_ts"], errors="coerce")
@@ -225,6 +231,7 @@ def train_walk_forward(
 
     edges = np.linspace(t0, calibration_start, n_folds + 2)
     folds = []
+    oof_p, oof_y = [], []  # prédictions hors échantillon des plis (calibration « stable »)
     for k in range(1, n_folds + 1):
         prog(0.1 + 0.5 * k / n_folds, f"Validation sur la période {k}/{n_folds}")
         test_start, test_end = edges[k], edges[k + 1]
@@ -237,6 +244,8 @@ def train_walk_forward(
         part = test.copy()
         part["p_raw"] = m.raw_proba(model_matrix(test, m.feature_names))
         yt = (test["outcome_r"].to_numpy() > 0).astype(int)
+        oof_p.append(part["p_raw"].to_numpy())
+        oof_y.append(yt)
         folds.append({
             "fold": k, "train": int(len(train)), "test": int(len(test)),
             "start": int(test_start), "end": int(test_end),
@@ -248,7 +257,23 @@ def train_walk_forward(
     prog(0.65, "Calibration sur une période réservée")
     eval_model = new_model().fit(dev)
     raw = eval_model.raw_proba(model_matrix(calibration, eval_model.feature_names))
-    eval_model.fit_calibration(raw, calibration.outcome_r.gt(0).astype(int).to_numpy())
+    y_cal = calibration.outcome_r.gt(0).astype(int).to_numpy()
+    if calibration_mode == "stable":
+        # Toutes les prédictions hors échantillon disponibles avant la sélection (plis + période de calibration) :
+        # plusieurs régimes de marché au lieu d'un seul ; une pente nulle ou négative ramène au taux de base.
+        cal_p, cal_y = np.concatenate([*oof_p, raw]), np.concatenate([*oof_y, y_cal])
+        fitted = eval_model.fit_calibration(cal_p, cal_y, guard=True)
+    else:
+        cal_p, cal_y = raw, y_cal
+        fitted = eval_model.fit_calibration(raw, y_cal)
+    # Diagnostic : une pente de Platt négative retourne le classement du modèle (calibration historique « platt ») ;
+    # la calibration « stable » ne l'applique jamais. Changer le défaut demande une validation humaine (registre, C082).
+    slope = float(eval_model.calib[0])
+    inverted = eval_model.calib != (1.0, 0.0) and slope < 0
+    flattened = calibration_mode == "stable" and slope == 0.0 and fitted[0] <= 0
+    report["calibration_fit"] = {"mode": calibration_mode, "slope": slope, "intercept": float(eval_model.calib[1]),
+                                 "slope_fitted": float(fitted[0]), "n": int(len(cal_y)), "auc_raw": _auc(cal_y, cal_p),
+                                 "inverted": bool(inverted), "flattened": bool(flattened)}
     eval_model.payoffs = payoff_table(dev)
     p_oos, er_oos = eval_model.predict(selection)
     y_oos = selection.outcome_r.gt(0).astype(int).to_numpy()
@@ -261,6 +286,7 @@ def train_walk_forward(
     report["threshold"] = thr
     report["threshold_table"] = thr_table
     report["oos_auc"] = _auc(y_oos, p_oos)
+    report["oos_auc_raw"] = _auc(y_oos, eval_model.raw_proba(model_matrix(selection, eval_model.feature_names)))
     report["calibration_oos"] = _calibration_table(p_oos, y_oos)
 
     # -- évaluation finale sur des données jamais vues ------------------------------
@@ -281,6 +307,7 @@ def train_walk_forward(
     report["holdout"] = {
         "n_candidates": int(len(hold)),
         "auc": _auc(y_h, p_h),
+        "auc_raw": _auc(y_h, eval_model.raw_proba(model_matrix(hold, eval_model.feature_names))),
         "brier": float(np.mean((p_h - y_h)**2)),
         "model": m_model,
         "baseline": m_base,
@@ -325,6 +352,12 @@ def train_walk_forward(
         reasons.insert(0, f"Espérance positive sur des données jamais vues : {_r(m_model['mean_r'])} R par trade sur {m_model['n']} trades.")
     if mode == "règles seules":
         reasons.insert(0, "Les règles seules ont été sélectionnées avant la période de contrôle.")
+    if flattened:
+        reasons.append(f"Calibration stabilisée : sur les périodes hors échantillon réunies, le modèle ne classait pas mieux que "
+                       f"le hasard (pente {fitted[0]:+.2f}) ; ses probabilités sont ramenées au taux de base, sans inverser son classement.")
+    if inverted:
+        reasons.append(f"Calibration inversée (pente {slope:+.2f}) : sur la période de calibration, le modèle classait les situations "
+                       "à l'envers ; ses probabilités inversent donc son classement brut. Signal instable : à examiner avant tout usage.")
 
     # Prometteur sans être prouvé : nettement positif sur les données jamais vues et nettement meilleur que « tout prendre ».
     # Le statut d'essai identifie un candidat aux analyses hors ligne.
@@ -347,6 +380,10 @@ def train_walk_forward(
         "holdout_ci": [(m_base if mode == "règles seules" else m_model)["ci_low"], (m_base if mode == "règles seules" else m_model)["ci_high"]],
         "baseline_mean_r": m_base["mean_r"],
         "auc": report["holdout"]["auc"],
+        "auc_raw": report["holdout"]["auc_raw"],
+        "calibration_inverted": bool(inverted),
+        "calibration_mode": calibration_mode,
+        "calibration_flattened": bool(flattened),
         "threshold": thr,
     }
     final.metrics = summary
