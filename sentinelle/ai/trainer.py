@@ -169,11 +169,12 @@ def train_walk_forward(
     recipe: str = DEFAULT_RECIPE,
     half_life_days: float | None = None,
     with_importance: bool = True,
+    extra_features: list[str] | None = None,
 ) -> TrainResult:
     t_start = time.time()
 
     def new_model() -> MetaModel:
-        return MetaModel(timeframe, recipe=recipe, half_life_days=half_life_days)
+        return MetaModel(timeframe, recipe=recipe, half_life_days=half_life_days, extra_features=list(extra_features or []))
 
     def prog(x: float, msg: str) -> None:
         if progress:
@@ -352,7 +353,8 @@ def train_walk_forward(
     final.metrics = summary
     eval_model.metrics = summary
     report["summary"] = summary
-    report["learner"] = {"recipe": recipe, "chosen": final.chosen, "selection": final.selection, "half_life_days": half_life_days}
+    report["learner"] = {"recipe": recipe, "chosen": final.chosen, "selection": final.selection, "half_life_days": half_life_days,
+                         "extra_features": list(extra_features or [])}
     report["duration_s"] = round(time.time() - t_start, 1)
     report["base_rate"] = float(y_all.mean())
     prog(1.0, "Terminé")
