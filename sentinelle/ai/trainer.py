@@ -172,12 +172,13 @@ def train_walk_forward(
     recipe: str = DEFAULT_RECIPE,
     half_life_days: float | None = None,
     calibration_mode: str = "platt",
+    bags: int = 0,
     with_importance: bool = True,
 ) -> TrainResult:
     t_start = time.time()
 
     def new_model() -> MetaModel:
-        return MetaModel(timeframe, recipe=recipe, half_life_days=half_life_days)
+        return MetaModel(timeframe, recipe=recipe, half_life_days=half_life_days, bags=bags)
 
     def prog(x: float, msg: str) -> None:
         if progress:
@@ -271,6 +272,7 @@ def train_walk_forward(
     slope = float(eval_model.calib[0])
     inverted = eval_model.calib != (1.0, 0.0) and slope < 0
     flattened = calibration_mode == "stable" and slope == 0.0 and fitted[0] <= 0
+    report["bags"] = int(bags)
     report["calibration_fit"] = {"mode": calibration_mode, "slope": slope, "intercept": float(eval_model.calib[1]),
                                  "slope_fitted": float(fitted[0]), "n": int(len(cal_y)), "auc_raw": _auc(cal_y, cal_p),
                                  "inverted": bool(inverted), "flattened": bool(flattened)}
