@@ -248,7 +248,14 @@ def train_walk_forward(
     prog(0.65, "Calibration sur une période réservée")
     eval_model = new_model().fit(dev)
     raw = eval_model.raw_proba(model_matrix(calibration, eval_model.feature_names))
-    eval_model.fit_calibration(raw, calibration.outcome_r.gt(0).astype(int).to_numpy())
+    y_cal = calibration.outcome_r.gt(0).astype(int).to_numpy()
+    eval_model.fit_calibration(raw, y_cal)
+    # Diagnostic seul (aucun effet sur les probabilités ni sur le verdict) : une pente de Platt négative
+    # retourne le classement du modèle ; toute correction est soumise à préenregistrement (registre, C082).
+    slope = float(eval_model.calib[0])
+    inverted = eval_model.calib != (1.0, 0.0) and slope <= 0
+    report["calibration_fit"] = {"slope": slope, "intercept": float(eval_model.calib[1]), "auc_raw": _auc(y_cal, raw),
+                                 "inverted": bool(inverted)}
     eval_model.payoffs = payoff_table(dev)
     p_oos, er_oos = eval_model.predict(selection)
     y_oos = selection.outcome_r.gt(0).astype(int).to_numpy()
@@ -261,6 +268,7 @@ def train_walk_forward(
     report["threshold"] = thr
     report["threshold_table"] = thr_table
     report["oos_auc"] = _auc(y_oos, p_oos)
+    report["oos_auc_raw"] = _auc(y_oos, eval_model.raw_proba(model_matrix(selection, eval_model.feature_names)))
     report["calibration_oos"] = _calibration_table(p_oos, y_oos)
 
     # -- évaluation finale sur des données jamais vues ------------------------------
@@ -281,6 +289,7 @@ def train_walk_forward(
     report["holdout"] = {
         "n_candidates": int(len(hold)),
         "auc": _auc(y_h, p_h),
+        "auc_raw": _auc(y_h, eval_model.raw_proba(model_matrix(hold, eval_model.feature_names))),
         "brier": float(np.mean((p_h - y_h)**2)),
         "model": m_model,
         "baseline": m_base,
@@ -325,6 +334,9 @@ def train_walk_forward(
         reasons.insert(0, f"Espérance positive sur des données jamais vues : {_r(m_model['mean_r'])} R par trade sur {m_model['n']} trades.")
     if mode == "règles seules":
         reasons.insert(0, "Les règles seules ont été sélectionnées avant la période de contrôle.")
+    if inverted:
+        reasons.append(f"Calibration inversée (pente {slope:+.2f}) : sur la période de calibration, le modèle classait les situations "
+                       "à l'envers ; ses probabilités inversent donc son classement brut. Signal instable : à examiner avant tout usage.")
 
     # Prometteur sans être prouvé : nettement positif sur les données jamais vues et nettement meilleur que « tout prendre ».
     # Le statut d'essai identifie un candidat aux analyses hors ligne.
@@ -347,6 +359,8 @@ def train_walk_forward(
         "holdout_ci": [(m_base if mode == "règles seules" else m_model)["ci_low"], (m_base if mode == "règles seules" else m_model)["ci_high"]],
         "baseline_mean_r": m_base["mean_r"],
         "auc": report["holdout"]["auc"],
+        "auc_raw": report["holdout"]["auc_raw"],
+        "calibration_inverted": bool(inverted),
         "threshold": thr,
     }
     final.metrics = summary
