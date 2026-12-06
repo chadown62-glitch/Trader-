@@ -58,6 +58,8 @@ MEMBERS = ("prudent", "moyen", "riche", "lin")
 # - données réelles (8 cryptos, validation chronologique) : score 0,561 pour « mixte », 0,538 pour « prudent », 0,534 pour « riche ».
 # « mixte » est donc la recette de référence : aussi bonne sur les règles riches, nettement meilleure quand le signal est faible.
 DEFAULT_RECIPE = "mixte"
+BAG_BLOCK_DAYS = 30  # ensachage : rééchantillonnage par blocs d'un mois (garde ensemble les situations d'une même période)
+BAG_SEED = 0
 
 
 def _logit(p: np.ndarray) -> np.ndarray:
@@ -82,10 +84,11 @@ class MetaModel:
     members: list = field(default_factory=list)
     chosen: str | None = None  # niveau de complexité réellement retenu
     selection: dict = field(default_factory=dict)  # scores de validation interne de chaque recette
+    bags: int = 0  # ensachage : nombre de modèles entraînés sur des rééchantillonnages par blocs ; 0 = modèle actuel
 
     def __setstate__(self, state: dict) -> None:
         # modèles enregistrés par une version précédente : un seul modèle « riche »
-        self.__dict__.update({"recipe": "riche", "half_life_days": None, "members": [], "chosen": "riche", "selection": {}})
+        self.__dict__.update({"recipe": "riche", "half_life_days": None, "members": [], "chosen": "riche", "selection": {}, "bags": 0})
         self.__dict__.update(state)
 
     @staticmethod
@@ -135,6 +138,25 @@ class MetaModel:
                 return recipe
         return DEFAULT_RECIPE
 
+    def _fit_bagged(self, names: list[str], cand: pd.DataFrame, X: pd.DataFrame, y: np.ndarray, w: np.ndarray | None) -> list:
+        """Ensachage : `bags` copies de la recette, chacune sur un tirage avec remise de blocs d'un mois.
+
+        Moyenner des modèles appris sur des échantillons différents réduit la part de leurs prédictions due au hasard
+        de l'échantillon d'apprentissage. Tirages fixés (graine `BAG_SEED`) : deux entraînements identiques donnent
+        le même modèle.
+        """
+        rng = np.random.default_rng(BAG_SEED)
+        blocks = cand["decision_ts"].to_numpy(dtype="int64") // (BAG_BLOCK_DAYS * 86_400_000)
+        uniq = np.unique(blocks)
+        rows = {b: np.flatnonzero(blocks == b) for b in uniq}
+        members = []
+        for _ in range(int(self.bags)):
+            idx = np.concatenate([rows[b] for b in rng.choice(uniq, size=len(uniq), replace=True)])
+            if len(np.unique(y[idx])) < 2:
+                continue
+            members += self._fit_members(names, X.iloc[idx], y[idx], None if w is None else w[idx])
+        return members or self._fit_members(names, X, y, w)
+
     def fit(self, cand: pd.DataFrame) -> "MetaModel":
         cand = cand[cand["outcome"].notna()]
         self.feature_names = list(MODEL_COLUMNS)
@@ -146,7 +168,10 @@ class MetaModel:
             self.chosen = "forcé"
         else:
             self.chosen = self._choose(cand, X, y, w) if self.recipe == "auto" else self.recipe
-            self.members = self._fit_members(RECIPES[self.chosen], X, y, w)
+            if self.bags and self.bags > 0:
+                self.members = self._fit_bagged(RECIPES[self.chosen], cand, X, y, w)
+            else:
+                self.members = self._fit_members(RECIPES[self.chosen], X, y, w)
         self.clf = self.members[0]
         self.payoffs = payoff_table(cand)
         if len(cand):
