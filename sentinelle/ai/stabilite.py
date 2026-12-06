@@ -105,12 +105,25 @@ def _summary(res) -> dict:
             "slope": cf.get("slope"), "slope_fitted": cf.get("slope_fitted"), "inverted": cf.get("inverted"), "flattened": cf.get("flattened")}
 
 
+def _empty(reason: str) -> dict:
+    return {"verdict": reason, "mode": None, "auc": None, "auc_raw": None, "brier": None, "n": 0, "mean_r": None, "sum_r": 0.0,
+            "base_n": 0, "base_mean_r": None, "base_sum_r": 0.0, "threshold": None, "slope": None, "slope_fitted": None,
+            "inverted": False, "flattened": False, "holdout_start": None}
+
+
 def origin_case(cand: pd.DataFrame, end_ms: int) -> dict:
     """Une origine : mêmes candidats, même modèle brut, les deux calibrations."""
     sub = cand[cand["decision_ts"] < end_ms].reset_index(drop=True)
     frac, start = holdout_fraction(sub["decision_ts"].to_numpy(), end_ms)
     out = {"origine": pd.Timestamp(end_ms, unit="ms").strftime("%Y-%m-%d"), "controle_debut": pd.Timestamp(start, unit="ms").strftime("%Y-%m-%d"),
-           "candidats": int(len(sub)), "part_controle": frac}
+           "candidats": int(len(sub)), "part_controle": frac,
+           "candidats_au_controle": int((sub["decision_ts"].to_numpy() >= start).sum())}
+    if not 0 < frac < 1:
+        # v1.1 : aucune situation pendant les 6 mois de contrôle (stratégies sans signal, ex. 2022) ; rien n'est
+        # pris, ni par l'une ni par l'autre variante : 0 R pour les deux, origine exclue de la moyenne de Brier.
+        for mode in MODES:
+            out[mode] = _empty("aucune situation au contrôle")
+        return out
     for mode in MODES:
         res = train_walk_forward(sub, TIMEFRAME, holdout_frac=frac, with_importance=False, calibration_mode=mode)
         out[mode] = _summary(res)

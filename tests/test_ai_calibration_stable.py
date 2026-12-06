@@ -144,3 +144,12 @@ def test_the_decision_rule_needs_all_four_criteria():
     assert good["criteres"] == {"C1": True, "C2": True, "C3": True, "C4": True} and good["decision"] == "stabilisation démontrée"
     worse = [{"platt": o["platt"], "stable": {**o["stable"], "brier": 0.26}} for o in origins]
     assert S.judge(bench, worse)["criteres"]["C1"] is False and S.judge(bench, worse)["decision"] == "stabilisation non démontrée"
+
+
+def test_an_origin_without_any_situation_in_its_control_window_counts_zero_for_both_variants():
+    t = S._ms("2021-01-01") + STEP * np.arange(400)  # dernières décisions mi-avril 2021, origine en septembre 2022
+    cand = pd.DataFrame({"decision_ts": t})
+    out = S.origin_case(cand, S._ms("2022-09-01"))
+    assert out["candidats_au_controle"] == 0 and out["part_controle"] <= 0
+    for mode in S.MODES:
+        assert out[mode]["n"] == 0 and out[mode]["sum_r"] == 0.0 and out[mode]["brier"] is None and out[mode]["holdout_start"] is None
