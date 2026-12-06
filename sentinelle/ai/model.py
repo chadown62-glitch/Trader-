@@ -82,10 +82,12 @@ class MetaModel:
     members: list = field(default_factory=list)
     chosen: str | None = None  # niveau de complexité réellement retenu
     selection: dict = field(default_factory=dict)  # scores de validation interne de chaque recette
+    extra_features: list = field(default_factory=list)  # caractéristiques ajoutées (challenger) ; vide = modèle actuel
 
     def __setstate__(self, state: dict) -> None:
         # modèles enregistrés par une version précédente : un seul modèle « riche »
-        self.__dict__.update({"recipe": "riche", "half_life_days": None, "members": [], "chosen": "riche", "selection": {}})
+        self.__dict__.update({"recipe": "riche", "half_life_days": None, "members": [], "chosen": "riche", "selection": {},
+                              "extra_features": []})
         self.__dict__.update(state)
 
     @staticmethod
@@ -137,7 +139,7 @@ class MetaModel:
 
     def fit(self, cand: pd.DataFrame) -> "MetaModel":
         cand = cand[cand["outcome"].notna()]
-        self.feature_names = list(MODEL_COLUMNS)
+        self.feature_names = list(MODEL_COLUMNS) + [c for c in self.extra_features if c not in MODEL_COLUMNS]
         X = model_matrix(cand, self.feature_names)
         y = (cand["outcome_r"].to_numpy() > 0).astype(int)
         w = self._weights(cand)
