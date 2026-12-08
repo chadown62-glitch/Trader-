@@ -20,7 +20,7 @@ def decision_fee(app, symbol):
 
 
 def test_default_is_unchanged_and_option_matches_the_decision_cost(tmp_path):
-    assert DEFAULT_SETTINGS["ai"]["full_cost_training"] is False
+    assert "full_cost_training" not in DEFAULT_SETTINGS["ai"]  # absente = désactivée ; défauts gelés intacts
     app = open_app(tmp_path / "a")
     try:
         assert app.portfolio_mode() == "main" and app.main_account()["quote"] == "EUR"
@@ -66,6 +66,8 @@ def test_setting_is_validated(tmp_path):
     try:
         with pytest.raises(SettingsError):
             app.update_settings({"ai": {"full_cost_training": "oui"}})
-        assert app.settings["ai"]["full_cost_training"] is False
+        assert "full_cost_training" not in app.settings["ai"]
+        app.update_settings({"ai": {"full_cost_training": False}})
+        assert app.settings["ai"]["full_cost_training"] is False and app.training_fee(app.settings) == 0.001
     finally:
         app.db.close()
