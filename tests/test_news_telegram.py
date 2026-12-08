@@ -213,3 +213,12 @@ def test_telegram_notifications_from_events(tg, app):
     assert "Stop non posé" in fake.sent[-1]["text"]
     app.bus.publish("trade_closed", {"account_id": 1, "symbol": "ETH/USDC", "origin": "ai", "realized_pnl": 12.5, "pnl_r": 0.8, "reason_close": "Objectif atteint"})
     assert "ETH/USDC" in fake.sent[-1]["text"] and "+0.80 R" in fake.sent[-1]["text"]
+
+
+def test_safety_halt_reaches_telegram(tg, app):
+    svc, fake = tg
+    svc.notify = lambda text, level="important": svc.send(text)  # envoi synchrone pour le test
+    app._startup()  # marchés chargés : le portefeuille principal peut être ouvert
+    main = app.main_account()["id"]
+    app.runtime(main).risk.halt("baisse de 10.4 % depuis le plus haut (limite 10 %)")
+    assert "Arrêt de sécurité" in fake.sent[-1]["text"] and "10.4 %" in fake.sent[-1]["text"]

@@ -39,11 +39,13 @@ class RiskDecision:
 
 
 class RiskManager:
-    def __init__(self, db: Database, account_id: int, settings_fn: Callable[[], dict], clock: Callable[[], float] = time.time):
+    def __init__(self, db: Database, account_id: int, settings_fn: Callable[[], dict], clock: Callable[[], float] = time.time,
+                 bus=None):
         self.db = db
         self.account_id = account_id
         self.settings_fn = settings_fn
         self.clock = clock
+        self.bus = bus  # facultatif : l'arrêt de sécurité est alors aussi annoncé (panel, Telegram)
 
     # -- état du compte ---------------------------------------------------------
     def _account_data(self) -> dict:
@@ -62,6 +64,12 @@ class RiskManager:
         d.update(halted=True, halted_reason=reason, halted_at=self.clock())
         self._save_account_data(d)
         self.db.log("critical", "risk", f"Arrêt de sécurité du compte {self.account_id} : {reason}")
+        if self.bus is not None:
+            row = self.db.one("SELECT name FROM accounts WHERE id = ?", (self.account_id,))
+            name = row["name"] if row else f"compte {self.account_id}"
+            self.bus.publish("alert", {"level": "critical", "account_id": self.account_id,
+                                       "message": f"Arrêt de sécurité ({name}) : {reason}. Aucune nouvelle position "
+                                                  "avant la reprise manuelle (Réglages)."})
 
     def resume(self) -> None:
         """Reprise manuelle après un arrêt de sécurité : la référence de baisse repart de zéro."""

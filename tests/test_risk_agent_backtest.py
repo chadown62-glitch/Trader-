@@ -69,6 +69,26 @@ def test_drawdown_triggers_halt_until_manual_resume(risk, db, paper, clock):
     assert _eval(risk, equity=10_500.0).approved
 
 
+
+def test_halt_is_announced_once_on_the_bus(db, paper, settings, clock):
+    from sentinelle.services.bus import EventBus
+    bus = EventBus(db)
+    seen = []
+    bus.add_listener(lambda topic, event: seen.append((topic, event["data"])))
+    risk = RiskManager(db, paper.account_id, lambda: settings, clock, bus=bus)
+    db.execute("INSERT INTO equity(account_id, ts, equity, cash) VALUES (?, ?, ?, ?)", (paper.account_id, clock() - 30 * 86400, 12_000, 12_000))
+    assert not _eval(risk, equity=10_500.0).approved
+    assert not _eval(risk, equity=10_500.0).approved  # déjà arrêté : pas de seconde alerte
+    alerts = [d for t, d in seen if t == "alert"]
+    assert len(alerts) == 1
+    assert alerts[0]["level"] == "critical" and alerts[0]["account_id"] == paper.account_id
+    assert "Arrêt de sécurité" in alerts[0]["message"] and "reprise manuelle" in alerts[0]["message"]
+
+
+def test_halt_without_bus_still_only_logs(risk, db, paper, clock):
+    risk.halt("essai sans bus")
+    assert risk.halted() == (True, "essai sans bus")
+
 def test_consecutive_losses_pause(risk, db, paper, clock):
     for k in range(4):
         db.insert("positions", {"account_id": paper.account_id, "symbol": "BTC/USDC", "origin": "ai", "status": "closed",
