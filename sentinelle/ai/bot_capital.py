@@ -42,6 +42,7 @@ from .trainer import build_dataset
 CAPITALS = (30.0, 50.0, 70.0)
 WINDOWS_WEEKS = (26, 52)
 TOO_SMALL = "Ordre trop petit pour la plateforme"
+WEEK_MS = 7 * 86_400_000
 
 
 def weekly_curve(periods: list[dict]) -> pd.Series:
@@ -53,9 +54,11 @@ def weekly_curve(periods: list[dict]) -> pd.Series:
         for t, v in p["equity"]:
             ts.append(int(t))
             eq.append(float(v))
-    s = pd.Series(eq, index=pd.to_datetime(ts, unit="ms", utc=True)).sort_index()
-    s = s[~s.index.duplicated(keep="last")]
-    return s.resample("7D", origin="start", label="right", closed="right").last().ffill()
+    order = np.argsort(np.asarray(ts, dtype=np.int64), kind="stable")
+    t, v = np.asarray(ts, dtype=np.int64)[order], np.asarray(eq, dtype=float)[order]
+    grid = np.arange(t[0], t[-1] + 1, WEEK_MS, dtype=np.int64)  # même grille sous pandas 2 et 3
+    last = np.searchsorted(t, grid, side="right") - 1  # dernier relevé à cette date (le plus récent s'il y en a deux)
+    return pd.Series(v[last], index=pd.to_datetime(grid, unit="ms", utc=True))
 
 
 def regularity(periods: list[dict]) -> dict:
