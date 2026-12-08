@@ -340,7 +340,7 @@ class App(LiveMixin, PortfolioMixin, PerformanceMixin, ChampionMixin, JournalMix
             broker.external_reserved = hub.ledger.reserved_by_asset
             broker.external_value = hub.ledger.liquidation_value
         rt = AccountRuntime(acc, broker, PositionManager(self.db, broker, self.bus, clock),
-                            RiskManager(self.db, acc["id"], lambda: self.settings, clock))
+                            RiskManager(self.db, acc["id"], lambda: self.settings, clock, bus=self.bus))
         rt.positions.close_listeners.append(self._on_position_closed)
         self.runtimes[acc["id"]] = rt
         return rt
