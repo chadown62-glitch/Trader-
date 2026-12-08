@@ -88,7 +88,7 @@ class TrainingMixin:
         coverage = {}
         hist, btc = self._histories(settings, tf, days, progress, coverage=coverage)
         enabled = [n for n, on in settings["ai"]["strategies"].items() if on]
-        fee, slip = settings["paper"]["fee_rate"], settings["paper"]["slippage_bps"] / 10_000
+        fee, slip = self.training_fee(settings), settings["paper"]["slippage_bps"] / 10_000
         progress(0.28, "Calcul des caractéristiques et des situations d'apprentissage")
         sample_counts = {}
         cand, _ = build_dataset(hist, tf, enabled, fee, slip, btc=btc, counts=sample_counts)
@@ -113,6 +113,8 @@ class TrainingMixin:
         report = dict(res.report)
         period = report.get("period", {})
         overlaps, unknown_periods = self._prior_windows(tf, period)
+        report["training_costs"] = {"fee_rate": fee, "slippage": slip,
+                                    "fx_included": fee != float(settings["paper"]["fee_rate"])}
         report["data_coverage"] = {
             "requested_days": days, "source": self.source.name, "timeframe": tf,
             "assets": coverage, "samples_by_asset": sample_counts, "candidates": len(cand),
@@ -201,6 +203,18 @@ class TrainingMixin:
             self.start_training(auto=True)
         except UserError:
             pass
+
+    def training_fee(self, settings: dict) -> float:
+        """Frais par ordre utilisés pour apprendre (``cost_r`` et résultats appris).
+
+        Par défaut, les seuls frais de la plateforme. Avec ``ai.full_cost_training``, le change du portefeuille
+        principal s'y ajoute quand il est tenu dans une autre monnaie que celle des paires : c'est le coût que l'agent
+        applique à ses décisions (``TradingAgent.cost_rate``)."""
+        fee = float(settings["paper"]["fee_rate"])
+        main = self.main_account() if self.portfolio_mode() == "main" else None
+        if settings["ai"].get("full_cost_training") and main and main["quote"] != settings["general"]["quote"]:
+            fee += settings["portfolio"]["fx_cost_bps"] / 10_000
+        return fee
 
     def backtest_conditions(self, capital: float | None = None) -> dict:
         """Capital en monnaie du compte, avec change historique au moment de chaque ordre."""

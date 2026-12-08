@@ -265,6 +265,10 @@ BOUNDS: dict[str, tuple] = {
     "ai.rules_fallback": ("bool",),
     "ai.recipe": ("str", ["auto", "mixte", "prudent", "lineaire", "moyen", "riche", "comite"]),
     "ai.half_life_days": ("float_or_none", 90.0, 3650.0),
+    # Option sans valeur par défaut (absente = désactivée) : les réglages par défaut restent identiques à ceux que le
+    # protocole prospectif gelé compare octet pour octet. Activée, le modèle apprend avec le coût complet du
+    # portefeuille principal (frais + change quand il est en euros), celui que l'agent applique à ses décisions.
+    "ai.full_cost_training": ("bool",),
     "signals.enabled": ("bool",),
     "signals.channels": ("list_str",),
     "signals.horizon_hours": ("int", 4, 24 * 14),
