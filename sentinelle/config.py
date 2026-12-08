@@ -98,6 +98,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "recipe": "mixte",
         # Oubli progressif : poids divisé par deux tous les N jours d'ancienneté (None = tout le passé pèse autant).
         "half_life_days": None,
+        # Apprendre avec le coût complet du portefeuille principal (frais + change quand il est en euros), le même que
+        # celui que l'agent applique à ses décisions (mesure ia-cout-v1). Désactivé tant que le propriétaire ne l'a pas validé.
+        "full_cost_training": False,
     },
     "risk": {
         "risk_per_trade": 0.005,  # 0,5 % du capital perdu si le stop est touché
@@ -265,6 +268,7 @@ BOUNDS: dict[str, tuple] = {
     "ai.rules_fallback": ("bool",),
     "ai.recipe": ("str", ["auto", "mixte", "prudent", "lineaire", "moyen", "riche", "comite"]),
     "ai.half_life_days": ("float_or_none", 90.0, 3650.0),
+    "ai.full_cost_training": ("bool",),
     "signals.enabled": ("bool",),
     "signals.channels": ("list_str",),
     "signals.horizon_hours": ("int", 4, 24 * 14),
