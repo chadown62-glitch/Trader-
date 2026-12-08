@@ -1,0 +1,33 @@
+{
+ "A2 BTC en tendance baissière": {
+  "calmar": 0.40289052257300195,
+  "decalages": 1621,
+  "part_au_moins_aussi_bon": 0.1462060456508328,
+  "quantiles_5_50_95": [
+   0.10574054043069325,
+   0.2810124836018318,
+   0.47609143978991497
+  ]
+ },
+ "A4 corrélation haute et BTC en baisse sur 30 jours": {
+  "calmar": 0.3666778081863937,
+  "decalages": 1621,
+  "part_au_moins_aussi_bon": 0.26588525601480567,
+  "quantiles_5_50_95": [
+   0.0499865396823082,
+   0.2675949006643315,
+   0.5667376393144147
+  ]
+ },
+ "retrait_au_hasard": {
+  "transactions_retirees": 17,
+  "tirages": 1000,
+  "graine": 20261209,
+  "part_au_moins_aussi_bon": 0.014,
+  "quantiles_5_50_95": [
+   0.21198506317695257,
+   0.28434682315052606,
+   0.3645294707113665
+  ]
+ }
+}
